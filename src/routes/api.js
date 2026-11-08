@@ -368,18 +368,19 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
           message: 'Chào mừng bạn quay trở lại',
           record: updatedRows[0],
         });
-        const [insertRes] = await pool.query(
-          'INSERT INTO simu (time, full_name, email, phone, count) VALUES (NOW(), ?, ?, ?, 1)',
-          [cleanName, cleanEmail, cleanPhone]
-        );
-        const [newRows] = await pool.query('SELECT * FROM simu WHERE id = ?', [insertRes.insertId]);
-        return res.json({
-          success: true,
-          isReturning: false,
-          message: 'Đăng ký phòng mô phỏng thành công',
-          record: newRows[0],
-        });
       }
+
+      const [insertRes] = await pool.query(
+        'INSERT INTO simu (time, full_name, email, phone, count) VALUES (NOW(), ?, ?, ?, 1)',
+        [cleanName, cleanEmail, cleanPhone]
+      );
+      const [newRows] = await pool.query('SELECT * FROM simu WHERE id = ?', [insertRes.insertId]);
+      return res.json({
+        success: true,
+        isReturning: false,
+        message: 'Đăng ký phòng mô phỏng thành công',
+        record: newRows[0],
+      });
     } catch (err) {
       res.status(500).json({ error: err.message || 'Lỗi lưu thông tin simu' });
     }
@@ -3460,6 +3461,75 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
       return res.status(500).json({
         success: false,
         message: 'Không thể gửi lệnh điều khiển thiết bị',
+        error: err.message
+      });
+    }
+  });
+
+  // Tiếp nhận yêu cầu xóa tài khoản & dữ liệu cá nhân (Tuân thủ Apple App Store 5.1.1(v) & Google Play Account Deletion Policy)
+  let isAccountDeletionTableReady = false;
+  async function ensureAccountDeletionTable() {
+    if (isAccountDeletionTableReady) return;
+    try {
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS account_deletion_requests (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          email VARCHAR(150) NOT NULL,
+          customer_name VARCHAR(150) DEFAULT '',
+          location_name VARCHAR(200) DEFAULT '',
+          platform VARCHAR(50) DEFAULT 'Mobile',
+          reason VARCHAR(255) DEFAULT 'Người dùng gửi yêu cầu xóa tài khoản từ ứng dụng Smart IOT',
+          status VARCHAR(50) DEFAULT 'PENDING',
+          created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+      `);
+      isAccountDeletionTableReady = true;
+    } catch (err) {
+      console.warn('Lỗi kiểm tra bảng account_deletion_requests:', err.message);
+    }
+  }
+
+  router.post('/account-deletion-request', async (req, res) => {
+    const email = String(req.body?.email || '').trim();
+    const customerName = String(req.body?.customer_name || req.body?.customerName || 'Khách hàng Smart IOT').trim();
+    const locationName = String(req.body?.location_name || req.body?.locationName || '').trim();
+    const platform = String(req.body?.platform || 'Mobile').trim();
+    const reason = String(
+      req.body?.reason || 'Người dùng gửi yêu cầu xóa tài khoản trực tiếp trên ứng dụng di động Smart IOT'
+    ).trim();
+
+    if (!email) {
+      return res.status(400).json({
+        success: false,
+        message: 'Thiếu email tài khoản cần xóa'
+      });
+    }
+
+    try {
+      await ensureAccountDeletionTable();
+      await pool.query(
+        `INSERT INTO account_deletion_requests (email, customer_name, location_name, platform, reason, status)
+         VALUES (?, ?, ?, ?, ?, 'PENDING')`,
+        [email, customerName, locationName, platform, reason]
+      );
+
+      sendConsultNotificationMail({
+        full_name: customerName,
+        email,
+        phone: 'N/A',
+        type: `Yêu cầu xóa tài khoản (${platform})`,
+        content: `Tài khoản: ${email} | Công trình: ${locationName || 'Chưa rõ'} | Lý do: ${reason}`,
+        source: `Smart IOT App (${platform})`
+      }).catch(() => {});
+
+      return res.json({
+        success: true,
+        message: 'Đã ghi nhận yêu cầu xóa tài khoản trên máy chủ 3AHOME. Toàn bộ dữ liệu sẽ được xóa vĩnh viễn trong vòng 48 giờ làm việc.'
+      });
+    } catch (err) {
+      return res.status(500).json({
+        success: false,
+        message: 'Lỗi ghi nhận yêu cầu xóa tài khoản',
         error: err.message
       });
     }
