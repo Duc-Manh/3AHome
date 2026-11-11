@@ -635,7 +635,7 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
         const placeholders = gatewayIds.map(() => '?').join(',');
         const [devs] = await pool.query(
           `SELECT d.device_id, d.device_code, d.device_name, d.device_type, d.slave_address, d.floor,
-                  t.\`show\`, t.raw_data, t.meter, t.control, t.recorded_at
+                  t.\`show\`, t.raw_data, t.meter, t.control, t.setup, t.recorded_at
            FROM devices d
            LEFT JOIN telemetry_data t
              ON t.id = (
@@ -2113,6 +2113,7 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
           raw_data TEXT DEFAULT NULL,
           meter TEXT DEFAULT NULL,
           control TEXT DEFAULT NULL,
+          setup TEXT DEFAULT NULL,
           recorded_at DATETIME DEFAULT CURRENT_TIMESTAMP,
           INDEX idx_telemetry_dev_time (device_id, recorded_at),
           INDEX idx_telemetry_time (recorded_at),
@@ -2120,7 +2121,7 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `);
 
-      // Tự động nâng cấp bảng telemetry_data: thêm cột id (nếu chưa có), `show`, raw_data, meter, control và xoá các cột cũ temperature, humidity, power, voltage, current, note
+      // Tự động nâng cấp bảng telemetry_data: thêm cột id (nếu chưa có), `show`, raw_data, meter, control, setup và xoá các cột cũ temperature, humidity, power, voltage, current, note
       try {
         const [tdCols] = await pool.query('SHOW COLUMNS FROM telemetry_data');
         const tdColNames = tdCols.map((c) => c.Field);
@@ -2136,7 +2137,8 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
           { name: 'show', def: '`show` TEXT DEFAULT NULL' },
           { name: 'raw_data', def: 'raw_data TEXT DEFAULT NULL' },
           { name: 'meter', def: 'meter TEXT DEFAULT NULL' },
-          { name: 'control', def: 'control TEXT DEFAULT NULL' }
+          { name: 'control', def: 'control TEXT DEFAULT NULL' },
+          { name: 'setup', def: 'setup TEXT DEFAULT NULL' }
         ];
         for (const col of dataColsToAdd) {
           if (!tdColNames.includes(col.name)) {
@@ -2633,18 +2635,20 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
         return set;
       };
 
-      // Giữ lại giá trị meter, control và trạng thái kênh điều khiển gần nhất của thiết bị
+      // Giữ lại giá trị meter, control, setup và trạng thái kênh điều khiển gần nhất của thiết bị
       let existingMeter = null;
       let existingControl = null;
+      let existingSetup = null;
       const mergedHistoricalShow = {};
       try {
         const [prevRows] = await pool.query(
-          'SELECT `show`, meter, control FROM telemetry_data WHERE device_id = ? ORDER BY id DESC LIMIT 20',
+          'SELECT `show`, meter, control, setup FROM telemetry_data WHERE device_id = ? ORDER BY id DESC LIMIT 20',
           [targetDeviceId]
         );
         for (const pr of prevRows) {
           if (!existingMeter) existingMeter = normalizeDbMeterControl(pr.meter);
           if (!existingControl) existingControl = normalizeDbMeterControl(pr.control);
+          if (!existingSetup) existingSetup = normalizeDbMeterControl(pr.setup);
           try {
             const rowShow =
               pr.show && typeof pr.show === 'string'
@@ -2668,7 +2672,10 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
         // ignore
       }
 
-      const controlChannelSet = parseControlChannelSet(existingControl);
+      const controlChannelSet = new Set([
+        ...parseControlChannelSet(existingControl),
+        ...parseControlChannelSet(existingSetup)
+      ]);
       const preservedControlState = {};
       controlChannelSet.forEach((ch) => {
         preservedControlState[ch] = ch in mergedHistoricalShow ? mergedHistoricalShow[ch] : 0;
@@ -2716,14 +2723,15 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
       const rawJsonStr = JSON.stringify(rawPayload);
 
       const [insRes] = await pool.query(`
-        INSERT INTO telemetry_data (device_id, \`show\`, raw_data, meter, control, recorded_at)
-        VALUES (?, ?, ?, ?, ?, NOW())
+        INSERT INTO telemetry_data (device_id, \`show\`, raw_data, meter, control, setup, recorded_at)
+        VALUES (?, ?, ?, ?, ?, ?, NOW())
       `, [
         targetDeviceId,
         showJsonStr,
         rawJsonStr,
         existingMeter,
-        existingControl
+        existingControl,
+        existingSetup
       ]);
 
       const nowIso = new Date().toISOString();
@@ -2739,11 +2747,12 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
           measurements: showObj,
           meter: existingMeter,
           control: existingControl,
+          setup: existingSetup,
           recorded_at: nowIso
         });
       }
 
-      res.json({ success: true, message: 'Đã lưu số liệu đo đạc vào bảng telemetry_data thành công', device_id: targetDeviceId, show: showObj, raw_data: rawPayload, meter: existingMeter, control: existingControl });
+      res.json({ success: true, message: 'Đã lưu số liệu đo đạc vào bảng telemetry_data thành công', device_id: targetDeviceId, show: showObj, raw_data: rawPayload, meter: existingMeter, control: existingControl, setup: existingSetup });
     } catch (err) {
       res.status(500).json({ success: false, message: err.message });
     }
@@ -2774,6 +2783,7 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
           t.raw_data,
           t.meter,
           t.control,
+          t.setup,
           DATE_FORMAT(t.recorded_at, '%Y-%m-%d %H:%i:%s') AS recorded_at,
           DATE_FORMAT(t.recorded_at, '%H:%i %d/%m') AS time_label
         FROM telemetry_data t
@@ -2843,12 +2853,14 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
 
       const latestMeterByDev = new Map();
       const latestControlByDev = new Map();
+      const latestSetupByDev = new Map();
       try {
         const [mcRows] = await pool.query(`
-          SELECT device_id, meter, control
+          SELECT device_id, meter, control, setup
           FROM telemetry_data
           WHERE (meter IS NOT NULL AND meter <> '')
              OR (control IS NOT NULL AND control <> '')
+             OR (setup IS NOT NULL AND setup <> '')
           ORDER BY id DESC
         `);
         for (const mc of mcRows) {
@@ -2861,6 +2873,10 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
             const cVal = normalizeColVal(mc.control);
             if (cVal) latestControlByDev.set(dId, cVal);
           }
+          if (!latestSetupByDev.has(dId)) {
+            const sVal = normalizeColVal(mc.setup);
+            if (sVal) latestSetupByDev.set(dId, sVal);
+          }
         }
       } catch {
         // ignore
@@ -2870,10 +2886,12 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
         const dId = Number(r.device_id);
         const normMeter = normalizeColVal(r.meter) || latestMeterByDev.get(dId) || null;
         const normControl = normalizeColVal(r.control) || latestControlByDev.get(dId) || null;
+        const normSetup = normalizeColVal(r.setup) || latestSetupByDev.get(dId) || null;
         return {
           ...r,
           meter: normMeter,
-          control: normControl
+          control: normControl,
+          setup: normSetup
         };
       });
 
@@ -2899,10 +2917,10 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
     }
   });
 
-  // 8.1b. Cập nhật cột meter và control trong bảng telemetry_data theo device_id
+  // 8.1b. Cập nhật cột meter, control và setup trong bảng telemetry_data theo device_id
   router.put('/telemetry-data/:deviceId/meter-control', async (req, res) => {
     const { deviceId } = req.params;
-    const { meter, control, device_ids } = req.body || {};
+    const { meter, control, setup, device_ids } = req.body || {};
     try {
       await ensureIotTables();
       const targetIds = Array.isArray(device_ids) && device_ids.length > 0
@@ -2944,6 +2962,10 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
         setClauses.push('control = ?');
         values.push(normalizeInputVal(control));
       }
+      if (setup !== undefined) {
+        setClauses.push('setup = ?');
+        values.push(normalizeInputVal(setup));
+      }
       if (setClauses.length > 0) {
         setClauses.push('recorded_at = recorded_at');
         const placeholders = targetIds.map(() => '?').join(',');
@@ -2954,10 +2976,11 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
       }
       res.json({
         success: true,
-        message: 'Đã lưu cột meter / control vào bảng telemetry_data thành công',
+        message: 'Đã lưu cột meter / control / setup vào bảng telemetry_data thành công',
         device_ids: targetIds,
         meter: meter !== undefined ? normalizeInputVal(meter) : undefined,
-        control: control !== undefined ? normalizeInputVal(control) : undefined
+        control: control !== undefined ? normalizeInputVal(control) : undefined,
+        setup: setup !== undefined ? normalizeInputVal(setup) : undefined
       });
     } catch (err) {
       res.status(500).json({ success: false, message: err.message });
@@ -3357,7 +3380,7 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
 
       if (devId) {
         const [latestRows] = await pool.query(
-          'SELECT id, `show`, raw_data, meter, control, recorded_at FROM telemetry_data WHERE device_id = ? ORDER BY id DESC LIMIT 20',
+          'SELECT id, `show`, raw_data, meter, control, setup, recorded_at FROM telemetry_data WHERE device_id = ? ORDER BY id DESC LIMIT 20',
           [devId]
         );
 
@@ -3365,6 +3388,7 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
         let rawObj = { device_code: formattedDevCode };
         let existingMeter = null;
         let existingControl = null;
+        let existingSetup = null;
 
         if (latestRows.length > 0) {
           for (const row of latestRows) {
@@ -3375,6 +3399,10 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
             if (!existingControl && row.control !== null && row.control !== undefined) {
               const s = typeof row.control === 'object' ? JSON.stringify(row.control) : String(row.control).trim();
               if (s && s !== '{}' && s !== '[]' && s !== 'null') existingControl = s;
+            }
+            if (!existingSetup && row.setup !== null && row.setup !== undefined) {
+              const s = typeof row.setup === 'object' ? JSON.stringify(row.setup) : String(row.setup).trim();
+              if (s && s !== '{}' && s !== '[]' && s !== 'null') existingSetup = s;
             }
             try {
               const parsedShow =
@@ -3421,8 +3449,8 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
           );
         } else {
           await pool.query(
-            'INSERT INTO telemetry_data (device_id, `show`, raw_data, meter, control, recorded_at) VALUES (?, ?, ?, ?, ?, NOW())',
-            [devId, showJsonStr, rawJsonStr, existingMeter, existingControl]
+            'INSERT INTO telemetry_data (device_id, `show`, raw_data, meter, control, setup, recorded_at) VALUES (?, ?, ?, ?, ?, ?, NOW())',
+            [devId, showJsonStr, rawJsonStr, existingMeter, existingControl, existingSetup]
           );
         }
 
@@ -3440,6 +3468,7 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
             measurements: showObj,
             meter: existingMeter,
             control: existingControl,
+            setup: existingSetup,
             recorded_at: latestRows.length > 0 && latestRows[0].recorded_at
               ? latestRows[0].recorded_at
               : new Date().toISOString()

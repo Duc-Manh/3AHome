@@ -566,6 +566,7 @@ function createStatefulMysqlMock() {
             raw_data: latestT ? latestT.raw_data : null,
             meter: latestT ? latestT.meter : null,
             control: latestT ? latestT.control : null,
+            setup: latestT ? latestT.setup ?? null : null,
             recorded_at: latestT ? latestT.recorded_at : null
           };
         });
@@ -691,6 +692,7 @@ function createStatefulMysqlMock() {
         raw_data: params[2],
         meter: params[3] ?? null,
         control: params[4] ?? null,
+        setup: params[5] ?? null,
         note: null,
         recorded_at: nowStr()
       });
@@ -707,15 +709,18 @@ function createStatefulMysqlMock() {
     if (upper.startsWith('UPDATE TELEMETRY_DATA SET') && upper.includes('WHERE DEVICE_ID IN')) {
       const setMeter = upper.includes('METER = ?');
       const setControl = upper.includes('CONTROL = ?');
+      const setSetup = upper.includes('SETUP = ?');
       let pIdx = 0;
       const newMeter = setMeter ? params[pIdx++] : undefined;
       const newControl = setControl ? params[pIdx++] : undefined;
+      const newSetup = setSetup ? params[pIdx++] : undefined;
       const devIdSet = new Set(params.slice(pIdx).map((n) => Number(n)));
       let count = 0;
       for (const row of state.telemetry_data) {
         if (devIdSet.has(Number(row.device_id))) {
           if (setMeter) row.meter = newMeter;
           if (setControl) row.control = newControl;
+          if (setSetup) row.setup = newSetup;
           count++;
         }
       }
@@ -736,11 +741,11 @@ function createStatefulMysqlMock() {
       state.telemetry_data = state.telemetry_data.filter((t) => Number(t.device_id) !== Number(params[0]));
       return [{ affectedRows: beforeLen - state.telemetry_data.length }, []];
     }
-    if (upper.startsWith('SELECT DEVICE_ID, METER, CONTROL FROM TELEMETRY_DATA')) {
+    if (upper.startsWith('SELECT DEVICE_ID, METER, CONTROL')) {
       const rows = state.telemetry_data
-        .filter((t) => (t.meter && t.meter !== '') || (t.control && t.control !== ''))
+        .filter((t) => (t.meter && t.meter !== '') || (t.control && t.control !== '') || (t.setup && t.setup !== ''))
         .sort((a, b) => b.id - a.id)
-        .map((t) => ({ device_id: t.device_id, meter: t.meter, control: t.control }));
+        .map((t) => ({ device_id: t.device_id, meter: t.meter, control: t.control, setup: t.setup ?? null }));
       return [rows, []];
     }
     if (upper.startsWith('SELECT T.ID, T.DEVICE_ID, D.DEVICE_CODE')) {
@@ -791,6 +796,7 @@ function createStatefulMysqlMock() {
             raw_data: t.raw_data,
             meter: t.meter,
             control: t.control,
+            setup: t.setup ?? null,
             recorded_at: t.recorded_at,
             time_label: String(t.recorded_at).slice(11, 16)
           };

@@ -274,6 +274,7 @@ export async function handleIncomingMqttTelemetry(
     let prevShowObj = {};
     let existingMeter = null;
     let existingControl = null;
+    let existingSetup = null;
     let latestRowId = null;
     const normalizeMeterControl = (val) => {
       if (val === null || val === undefined) return null;
@@ -329,7 +330,7 @@ export async function handleIncomingMqttTelemetry(
     const mergedHistoricalShow = {};
     try {
       const [prevRows] = await dbPool.query(
-        'SELECT id, `show`, meter, control FROM telemetry_data WHERE device_id = ? ORDER BY id DESC LIMIT 20',
+        'SELECT id, `show`, meter, control, setup FROM telemetry_data WHERE device_id = ? ORDER BY id DESC LIMIT 20',
         [devId]
       );
       if (prevRows.length > 0) {
@@ -337,6 +338,7 @@ export async function handleIncomingMqttTelemetry(
         for (const pr of prevRows) {
           if (!existingMeter) existingMeter = normalizeMeterControl(pr.meter);
           if (!existingControl) existingControl = normalizeMeterControl(pr.control);
+          if (!existingSetup) existingSetup = normalizeMeterControl(pr.setup);
           try {
             const rowShow =
               pr.show && typeof pr.show === 'string'
@@ -368,7 +370,10 @@ export async function handleIncomingMqttTelemetry(
       // ignore
     }
 
-    const controlChannelSet = parseControlChannelSet(existingControl);
+    const controlChannelSet = new Set([
+      ...parseControlChannelSet(existingControl),
+      ...parseControlChannelSet(existingSetup)
+    ]);
     const preservedControlState = {};
     controlChannelSet.forEach((ch) => {
       if (ch in prevShowObj) {
@@ -434,10 +439,10 @@ export async function handleIncomingMqttTelemetry(
     } else {
       const [insRes] = await dbPool.query(
         `
-        INSERT INTO telemetry_data (device_id, \`show\`, raw_data, meter, control, recorded_at)
-        VALUES (?, ?, ?, ?, ?, NOW())
+        INSERT INTO telemetry_data (device_id, \`show\`, raw_data, meter, control, setup, recorded_at)
+        VALUES (?, ?, ?, ?, ?, ?, NOW())
       `,
-        [devId, showJsonStr, rawJsonStr, existingMeter, existingControl]
+        [devId, showJsonStr, rawJsonStr, existingMeter, existingControl, existingSetup]
       );
       recordId = insRes.insertId;
     }
@@ -460,6 +465,7 @@ export async function handleIncomingMqttTelemetry(
       measurements: showObj,
       meter: existingMeter,
       control: existingControl,
+      setup: existingSetup,
       recorded_at: new Date().toISOString()
     };
     broadcastWs(wsPayload);
