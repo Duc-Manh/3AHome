@@ -140,14 +140,22 @@ export async function sendCustomerAccountMail({
   toEmail,
   projectName = '',
   username,
-  password = '3AH@me'
+  password = '3AH@me',
+  isReset = false
 }) {
   if (!toEmail || !toEmail.includes('@') || toEmail === 'Chưa cập nhật') {
     return { success: false, error: 'Email người nhận không hợp lệ' };
   }
 
-  const subject = `[3AHOME] Thông tin tài khoản truy cập dự án: ${projectName || 'Hệ thống Smart IoT'}`;
+  const subject = isReset
+    ? `[3AHOME] Cấp lại mật khẩu truy cập dự án: ${projectName || 'Hệ thống Smart IoT'}`
+    : `[3AHOME] Thông tin tài khoản truy cập dự án: ${projectName || 'Hệ thống Smart IoT'}`;
   const userLogin = username || toEmail;
+  const badgeText = isReset ? '🔑 CẤP LẠI MẬT KHẨU TRUY CẬP' : '🔑 TÀI KHOẢN TRUY CẬP DỰ ÁN';
+  const introText = isReset
+    ? `Quản trị viên hệ thống 3AHOME vừa thực hiện cấp lại mật khẩu mới cho dự án <strong>${projectName}</strong>. Mật khẩu cũ đã được vô hiệu hoá. Dưới đây là thông tin đăng nhập mới của Quý khách:`
+    : `Hệ thống 3AHOME vừa khởi tạo thành công thông tin dự án <strong>${projectName}</strong>. Dưới đây là thông tin tài khoản đăng nhập để Quý khách quản lý và giám sát hệ thống:`;
+  const passLabel = isReset ? 'Mật khẩu mới:' : 'Mật khẩu mặc định:';
 
   const htmlContent = `
     <!DOCTYPE html>
@@ -177,10 +185,10 @@ export async function sendCustomerAccountMail({
           <p>Hệ thống BMS &amp; Giải pháp Điều khiển Thông minh Smart IoT</p>
         </div>
         <div class="mail-body">
-          <div class="tag-badge">🔑 TÀI KHOẢN TRUY CẬP DỰ ÁN</div>
+          <div class="tag-badge">${badgeText}</div>
           <p style="font-size: 14.5px; line-height: 1.6; color: #1e293b; margin-top: 0;">
             Kính gửi Quý khách hàng,<br/>
-            Hệ thống 3AHOME vừa khởi tạo thành công thông tin dự án <strong>${projectName}</strong>. Dưới đây là thông tin tài khoản đăng nhập để Quý khách quản lý và giám sát hệ thống:
+            ${introText}
           </p>
 
           <table class="cred-table">
@@ -189,7 +197,7 @@ export async function sendCustomerAccountMail({
               <td class="value" style="color: #1D58BB; font-size: 15px;">${userLogin}</td>
             </tr>
             <tr>
-              <td class="label">Mật khẩu mặc định:</td>
+              <td class="label">${passLabel}</td>
               <td class="value" style="font-family: monospace; font-size: 16px; color: #ea580c; letter-spacing: 1px;">${password}</td>
             </tr>
           </table>

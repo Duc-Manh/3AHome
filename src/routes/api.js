@@ -1,5 +1,6 @@
 import express from 'express';
 import bcrypt from 'bcryptjs';
+import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
 import rateLimit from 'express-rate-limit';
 import fs from 'fs';
@@ -2343,19 +2344,51 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
     }
   });
 
+const CUSTOMER_PASS_PREFIX = '3AH@me';
+const CUSTOMER_PASS_CHARSET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
+const generatedCustomerPasswords = new Set();
+
+function generateUniqueCustomerPassword() {
+  let candidate = '';
+  do {
+    let suffix = '';
+    for (let i = 0; i < 6; i++) {
+      suffix += CUSTOMER_PASS_CHARSET[crypto.randomInt(0, CUSTOMER_PASS_CHARSET.length)];
+    }
+    candidate = `${CUSTOMER_PASS_PREFIX}${suffix}`;
+  } while (generatedCustomerPasswords.has(candidate));
+  generatedCustomerPasswords.add(candidate);
+  return candidate;
+}
+
   // 2. Tạo mới dự án vào Database (locations -> gateways -> devices) (Yêu cầu đăng nhập)
   router.post('/customer-projects', authenticateToken, async (req, res) => {
-    const { projectName, address, phone, email, customer_pass, gateway, status, devices } = req.body;
+    const { projectName, address, phone, email, customer_pass, customer_raw_pass, gateway, status, devices } = req.body;
     try {
       await ensureIotTables();
-      const rawPass = customer_pass || '3AH@me';
-      let hashedPass = rawPass;
-      try {
-        if (!rawPass.startsWith('$2a$') && !rawPass.startsWith('$2b$')) {
-          hashedPass = await bcrypt.hash(rawPass, 10);
+      const isPreHashed = typeof customer_pass === 'string' && (customer_pass.startsWith('$2a$') || customer_pass.startsWith('$2b$'));
+      let mailPass = '';
+      let hashedPass = '';
+
+      if (isPreHashed) {
+        hashedPass = customer_pass;
+        if (typeof customer_raw_pass === 'string' && customer_raw_pass.trim() && !customer_raw_pass.startsWith('$2a$') && !customer_raw_pass.startsWith('$2b$')) {
+          mailPass = customer_raw_pass.trim();
+          generatedCustomerPasswords.add(mailPass);
         }
-      } catch (hashErr) {
-        hashedPass = rawPass;
+      } else {
+        const plainPass = (typeof customer_pass === 'string' && customer_pass.trim())
+          ? customer_pass.trim()
+          : (typeof customer_raw_pass === 'string' && customer_raw_pass.trim())
+            ? customer_raw_pass.trim()
+            : generateUniqueCustomerPassword();
+        mailPass = plainPass;
+        generatedCustomerPasswords.add(plainPass);
+        try {
+          hashedPass = await bcrypt.hash(plainPass, 10);
+        } catch (hashErr) {
+          hashedPass = plainPass;
+        }
       }
       const [locResult] = await pool.query(`
         INSERT INTO locations (location_name, address, customer_phone, customer_email, customer_pass, status)
@@ -2403,16 +2436,16 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
       }
 
       // Gửi email thông tin tài khoản đăng nhập cho khách hàng nếu có email hợp lệ
-      if (email && email.includes('@') && email !== 'Chưa cập nhật') {
+      if (email && email.includes('@') && email !== 'Chưa cập nhật' && mailPass) {
         sendCustomerAccountMail({
           toEmail: email.trim(),
           projectName: projectName || 'Dự án mới',
           username: email.trim(),
-          password: '3AH@me'
+          password: mailPass
         }).catch((mailErr) => console.warn('Lỗi khi gửi email tài khoản:', mailErr));
       }
 
-      res.json({ success: true, message: 'Đã tạo dự án thành công vào database', locationId });
+      res.json({ success: true, message: 'Đã tạo dự án thành công vào database', locationId, generated_pass: mailPass || undefined });
     } catch (err) {
       res.status(500).json({ success: false, message: err.message });
     }
@@ -2431,6 +2464,54 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
       res.json(result);
     } catch (err) {
       res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // 2.2. API cấp lại mật khẩu ngẫu nhiên mới cho dự án khách hàng (Yêu cầu đăng nhập Admin / Nhân sự)
+  router.post('/customer-projects/:id/reset-password', authenticateToken, async (req, res) => {
+    const { id } = req.params;
+    try {
+      await ensureIotTables();
+      const [rows] = await pool.query(
+        'SELECT location_id, location_name, customer_email FROM locations WHERE location_id = ? LIMIT 1',
+        [id]
+      );
+      if (!rows || rows.length === 0) {
+        return res.status(404).json({ success: false, message: 'Không tìm thấy dự án khách hàng.' });
+      }
+
+      const loc = rows[0];
+      const newRawPass = generateUniqueCustomerPassword();
+      const hashedPass = await bcrypt.hash(newRawPass, 10);
+
+      await pool.query(
+        'UPDATE locations SET customer_pass = ? WHERE location_id = ?',
+        [hashedPass, loc.location_id]
+      );
+
+      const customerEmail = (loc.customer_email || '').trim();
+      const hasValidEmail = Boolean(customerEmail && customerEmail.includes('@') && customerEmail !== 'Chưa cập nhật');
+
+      if (hasValidEmail) {
+        sendCustomerAccountMail({
+          toEmail: customerEmail,
+          projectName: loc.location_name || 'Dự án 3AHOME',
+          username: customerEmail,
+          password: newRawPass,
+          isReset: true
+        }).catch((mailErr) => console.warn('Lỗi khi gửi email cấp lại mật khẩu:', mailErr));
+      }
+
+      res.json({
+        success: true,
+        message: 'Đã cấp lại mật khẩu mới thành công!',
+        generated_pass: newRawPass,
+        emailSent: hasValidEmail,
+        email: hasValidEmail ? customerEmail : 'Chưa cập nhật',
+        projectName: loc.location_name || ''
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message || 'Lỗi cấp lại mật khẩu khách hàng' });
     }
   });
 
