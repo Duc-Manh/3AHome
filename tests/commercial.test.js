@@ -161,7 +161,6 @@ function createStatefulMysqlMock() {
         id: 5001,
         device_id: 1001,
         show: JSON.stringify({ m1: 24.5, m2: 60, m3: 1 }),
-        raw_data: JSON.stringify({ device_code: 'DEV_ALPHA_T1', m1: 24.5, m2: 60, m3: 1 }),
         meter: JSON.stringify({ m1: 'Nhiệt độ', m2: 'Độ ẩm' }),
         control: JSON.stringify({ m3: 'Đèn sảnh' }),
         note: null,
@@ -171,7 +170,6 @@ function createStatefulMysqlMock() {
         id: 5002,
         device_id: 2001,
         show: JSON.stringify({ m1: 380.2 }),
-        raw_data: JSON.stringify({ device_code: 'DEV_BETA_M1', m1: 380.2 }),
         meter: JSON.stringify({ m1: 'Điện áp 3 pha' }),
         control: null,
         note: null,
@@ -265,7 +263,6 @@ function createStatefulMysqlMock() {
           { Field: 'id' },
           { Field: 'device_id' },
           { Field: 'show' },
-          { Field: 'raw_data' },
           { Field: 'meter' },
           { Field: 'control' },
           { Field: 'recorded_at' }
@@ -354,7 +351,10 @@ function createStatefulMysqlMock() {
     }
     if (upper.startsWith('SELECT L.LOCATION_ID AS ID') && upper.includes('FROM LOCATIONS L')) {
       const rows = [];
-      const sortedLocs = [...state.locations].sort((a, b) => b.location_id - a.location_id);
+      let sortedLocs = [...state.locations].sort((a, b) => b.location_id - a.location_id);
+      if (upper.includes('WHERE L.LOCATION_ID = ?') && params.length > 0) {
+        sortedLocs = sortedLocs.filter((l) => Number(l.location_id) === Number(params[0]));
+      }
       for (const l of sortedLocs) {
         const gws = state.gateways.filter((g) => Number(g.location_id) === Number(l.location_id));
         if (gws.length === 0) {
@@ -454,6 +454,10 @@ function createStatefulMysqlMock() {
           .map((g) => ({ gateway_id: g.gateway_id })),
         []
       ];
+    }
+    if (upper.startsWith('SELECT LOCATION_ID FROM GATEWAYS WHERE GATEWAY_ID = ?')) {
+      const gw = state.gateways.find((g) => Number(g.gateway_id) === Number(params[0]));
+      return [gw ? [{ location_id: gw.location_id }] : [], []];
     }
     if (upper.startsWith('SELECT GATEWAY_ID FROM GATEWAYS ORDER BY GATEWAY_ID ASC LIMIT 1')) {
       const sorted = [...state.gateways].sort((a, b) => a.gateway_id - b.gateway_id);
@@ -563,10 +567,10 @@ function createStatefulMysqlMock() {
             slave_address: d.slave_address,
             floor: d.floor,
             show: latestT ? latestT.show : null,
-            raw_data: latestT ? latestT.raw_data : null,
             meter: latestT ? latestT.meter : null,
             control: latestT ? latestT.control : null,
             setup: latestT ? latestT.setup ?? null : null,
+            timer: latestT ? latestT.timer ?? null : null,
             recorded_at: latestT ? latestT.recorded_at : null
           };
         });
@@ -581,12 +585,17 @@ function createStatefulMysqlMock() {
         []
       ];
     }
-    if (upper.startsWith('SELECT D.DEVICE_ID, G.GATEWAY_SN FROM DEVICES D LEFT JOIN GATEWAYS G')) {
+    if (upper.startsWith('SELECT D.DEVICE_ID, G.GATEWAY_SN') && upper.includes('FROM DEVICES D LEFT JOIN GATEWAYS G')) {
       const code = String(params[0] || '').toUpperCase();
       const d = state.devices.find((item) => String(item.device_code).toUpperCase() === code);
       if (!d) return [[], []];
       const gw = state.gateways.find((g) => Number(g.gateway_id) === Number(d.gateway_id));
-      return [[{ device_id: d.device_id, gateway_sn: gw ? gw.gateway_sn : null }], []];
+      return [[{ device_id: d.device_id, gateway_sn: gw ? gw.gateway_sn : null, location_id: gw ? gw.location_id : null }], []];
+    }
+    if (upper.startsWith('SELECT G.LOCATION_ID FROM DEVICES D LEFT JOIN GATEWAYS G')) {
+      const d = state.devices.find((item) => Number(item.device_id) === Number(params[0]));
+      const gw = d ? state.gateways.find((g) => Number(g.gateway_id) === Number(d.gateway_id)) : null;
+      return [gw ? [{ location_id: gw.location_id }] : [], []];
     }
     if (upper.startsWith('SELECT COUNT(*) AS CNT FROM DEVICES WHERE UPPER(TRIM(DEVICE_CODE)) = ?')) {
       const code = String(params[0] || '').trim().toUpperCase();
@@ -598,20 +607,16 @@ function createStatefulMysqlMock() {
       const existing = state.devices.find((d) => d.device_code.toUpperCase() === code);
       if (existing && upper.includes('ON DUPLICATE KEY UPDATE')) {
         existing.device_name = params[2];
-        existing.slave_address = Number(params[4]) || 1;
-        existing.floor = params[5] || 'Khu vực chính';
+        existing.floor = params[3] || 'Khu vực chính';
         return [{ insertId: existing.device_id, affectedRows: 1 }, []];
       }
       const device_id = nextId();
-      const hasExplicitSlave = params.length >= 6;
       state.devices.push({
         device_id,
         gateway_id: Number(params[0]),
         device_code: code,
         device_name: params[2],
-        device_type: params[3] || 'sensor',
-        slave_address: hasExplicitSlave ? Number(params[4]) || 1 : 1,
-        floor: hasExplicitSlave ? params[5] : params[4] || 'Khu vực chính',
+        floor: params[3] || 'Khu vực chính',
         created_at: '2026-11-09'
       });
       return [{ insertId: device_id, affectedRows: 1 }, []];
@@ -643,29 +648,25 @@ function createStatefulMysqlMock() {
         id,
         device_code: params[0],
         name: params[1],
-        type: params[2],
-        unit: params[3],
-        quantity: params[4],
-        quantity_out: params[5],
-        quantity_remain: params[6],
-        time: params[7],
-        time_in: params[8],
-        time_out: params[9],
-        status: params[10]
+        quantity: params[2],
+        quantity_out: params[3],
+        quantity_remain: params[4],
+        time: params[5],
+        time_in: params[6],
+        time_out: params[7],
+        status: params[8]
       });
       return [{ insertId: id, affectedRows: 1 }, []];
     }
     if (upper.startsWith('UPDATE STORAGE SET DEVICE_CODE = ?')) {
-      const item = state.storage.find((s) => Number(s.id) === Number(params[10]));
+      const item = state.storage.find((s) => Number(s.id) === Number(params[8]));
       if (item) {
         item.device_code = params[0];
         item.name = params[1];
-        item.type = params[2];
-        item.unit = params[3];
-        item.quantity = params[4];
-        item.quantity_out = params[5];
-        item.quantity_remain = params[6];
-        item.status = params[7];
+        item.quantity = params[2];
+        item.quantity_out = params[3];
+        item.quantity_remain = params[4];
+        item.status = params[5];
       }
       return [{ affectedRows: item ? 1 : 0 }, []];
     }
@@ -676,6 +677,10 @@ function createStatefulMysqlMock() {
     }
 
     // --- TELEMETRY_DATA ---
+    if (upper.startsWith('SELECT ID FROM TELEMETRY_DATA WHERE DEVICE_ID = ? LIMIT 1')) {
+      const found = state.telemetry_data.find((t) => Number(t.device_id) === Number(params[0]));
+      return [found ? [{ id: found.id }] : [], []];
+    }
     if (upper.includes('FROM TELEMETRY_DATA WHERE DEVICE_ID = ? ORDER BY ID DESC LIMIT 20')) {
       const rows = state.telemetry_data
         .filter((t) => Number(t.device_id) === Number(params[0]))
@@ -689,20 +694,26 @@ function createStatefulMysqlMock() {
         id,
         device_id: Number(params[0]),
         show: params[1],
-        raw_data: params[2],
-        meter: params[3] ?? null,
-        control: params[4] ?? null,
-        setup: params[5] ?? null,
+        meter: params[2] ?? null,
+        control: params[3] ?? null,
+        setup: params[4] ?? null,
+        timer: params[5] ?? null,
+        device_groups: params[6] ?? null,
         note: null,
         recorded_at: nowStr()
       });
       return [{ insertId: id, affectedRows: 1 }, []];
     }
-    if (upper.startsWith('UPDATE TELEMETRY_DATA SET `SHOW` = ?, RAW_DATA = ?, RECORDED_AT = RECORDED_AT WHERE ID = ?')) {
-      const row = state.telemetry_data.find((t) => Number(t.id) === Number(params[2]));
+    if (
+      upper.startsWith('UPDATE TELEMETRY_DATA SET `SHOW` = ?, RECORDED_AT = RECORDED_AT WHERE ID = ?') ||
+      upper.startsWith('UPDATE TELEMETRY_DATA SET `SHOW` = ?, RECORDED_AT = NOW() WHERE ID = ?')
+    ) {
+      const row = state.telemetry_data.find((t) => Number(t.id) === Number(params[1]));
       if (row) {
         row.show = params[0];
-        row.raw_data = params[1];
+        if (upper.includes('RECORDED_AT = NOW()')) {
+          row.recorded_at = nowStr();
+        }
       }
       return [{ affectedRows: row ? 1 : 0 }, []];
     }
@@ -710,10 +721,12 @@ function createStatefulMysqlMock() {
       const setMeter = upper.includes('METER = ?');
       const setControl = upper.includes('CONTROL = ?');
       const setSetup = upper.includes('SETUP = ?');
+      const setTimer = upper.includes('TIMER = ?');
       let pIdx = 0;
       const newMeter = setMeter ? params[pIdx++] : undefined;
       const newControl = setControl ? params[pIdx++] : undefined;
       const newSetup = setSetup ? params[pIdx++] : undefined;
+      const newTimer = setTimer ? params[pIdx++] : undefined;
       const devIdSet = new Set(params.slice(pIdx).map((n) => Number(n)));
       let count = 0;
       for (const row of state.telemetry_data) {
@@ -721,6 +734,7 @@ function createStatefulMysqlMock() {
           if (setMeter) row.meter = newMeter;
           if (setControl) row.control = newControl;
           if (setSetup) row.setup = newSetup;
+          if (setTimer) row.timer = newTimer;
           count++;
         }
       }
@@ -743,9 +757,9 @@ function createStatefulMysqlMock() {
     }
     if (upper.startsWith('SELECT DEVICE_ID, METER, CONTROL')) {
       const rows = state.telemetry_data
-        .filter((t) => (t.meter && t.meter !== '') || (t.control && t.control !== '') || (t.setup && t.setup !== ''))
+        .filter((t) => (t.meter && t.meter !== '') || (t.control && t.control !== '') || (t.setup && t.setup !== '') || (t.timer && t.timer !== ''))
         .sort((a, b) => b.id - a.id)
-        .map((t) => ({ device_id: t.device_id, meter: t.meter, control: t.control, setup: t.setup ?? null }));
+        .map((t) => ({ device_id: t.device_id, meter: t.meter, control: t.control, setup: t.setup ?? null, timer: t.timer ?? null }));
       return [rows, []];
     }
     if (upper.startsWith('SELECT T.ID, T.DEVICE_ID, D.DEVICE_CODE')) {
@@ -793,10 +807,10 @@ function createStatefulMysqlMock() {
             project_name: l ? l.location_name : 'Dự án nội bộ',
             project_address: l ? l.address : null,
             show: t.show,
-            raw_data: t.raw_data,
             meter: t.meter,
             control: t.control,
             setup: t.setup ?? null,
+            timer: t.timer ?? null,
             recorded_at: t.recorded_at,
             time_label: String(t.recorded_at).slice(11, 16)
           };
@@ -1390,7 +1404,11 @@ test('07. [Tenant-01] Chu trình CRUD Dự án khách hàng (/api/customer-proje
   });
   assert.equal(updateRes.status, 200);
 
-  const listRes = await invokeApp(app, { method: 'GET', url: '/api/customer-projects' });
+  const listRes = await invokeApp(app, {
+    method: 'GET',
+    url: '/api/customer-projects',
+    headers: { Authorization: `Bearer ${adminToken}` }
+  });
   assert.equal(listRes.status, 200);
   const found = listRes.json.data.find((p) => p.id === newLocId);
   assert.equal(found.projectName, 'Resort biển Lăng Cô (Giai đoạn 2)');
@@ -1434,7 +1452,11 @@ test('09. [Tenant-03] Gán thêm thiết bị vào dự án (/api/customer-proje
   assert.equal(addDevRes.status, 200);
   assert.ok(addDevRes.json.deviceId);
 
-  const storageRes = await invokeApp(app, { method: 'GET', url: '/api/storage' });
+  const storageRes = await invokeApp(app, {
+    method: 'GET',
+    url: '/api/storage',
+    headers: { Authorization: `Bearer ${adminToken}` }
+  });
   assert.equal(storageRes.status, 200);
   const stockItem = storageRes.json.data.find((s) => s.device_code === 'DEV_NEW_STOCK');
   assert.equal(stockItem.quantity_out, 1);
@@ -1464,7 +1486,8 @@ test('10. [Tenant-04] Tự động đăng ký thiết bị mới theo gateway_sn
 test('11. [Tenant-05] Cô lập dữ liệu đa khách hàng: GET /api/telemetry-data?location_id=10 tuyệt đối không lộ dữ liệu location_id=20', async () => {
   const resA = await invokeApp(app, {
     method: 'GET',
-    url: '/api/telemetry-data?location_id=10'
+    url: '/api/telemetry-data?location_id=10',
+    headers: { Authorization: `Bearer ${adminToken}` }
   });
   assert.equal(resA.status, 200);
   assert.ok(resA.json.data.length >= 1);
@@ -1544,6 +1567,7 @@ test('16. [MQTT-04] Điều khiển 2 chiều POST /api/device-control phát đ�
   const res = await invokeApp(app, {
     method: 'POST',
     url: '/api/device-control',
+    headers: { Authorization: `Bearer ${adminToken}` },
     body: { device_code: 'DEV_ALPHA_T1', channel: 'm3', value: 1 }
   });
   assert.equal(res.status, 200);
@@ -1611,6 +1635,20 @@ test('18. [MQTT-06] Bảo mật MQTT Broker: xác thực tài khoản, chặn To
   assert.ok(badAuthErr);
   assert.equal(badAuthErr.returnCode, 4);
 
+  // Chặn tuyệt đối kẽ hở bypass username === client.id
+  let spoofedClientIdErr = null;
+  authenticateMqttClient(
+    { id: 'spoof_gw' },
+    'spoof_gw',
+    Buffer.from('any_random_pass'),
+    (err) => {
+      spoofedClientIdErr = err;
+    },
+    { requireAuth: true }
+  );
+  assert.ok(spoofedClientIdErr);
+  assert.equal(spoofedClientIdErr.returnCode, 4);
+
   let unauthSubErr = null;
   authorizeMqttSubscribe({ id: 'gw_01' }, { topic: 'othercompany/secret/#' }, (err) => {
     unauthSubErr = err;
@@ -1660,6 +1698,7 @@ test('20. [MQTT-08] Phát sự kiện WebSocket TELEMETRY_DATA_SAVED phân biệ
   await invokeApp(app, {
     method: 'POST',
     url: '/api/device-control',
+    headers: { Authorization: `Bearer ${adminToken}` },
     body: { device_code: 'DEV_ALPHA_T1', channel: 'm3', value: 1 }
   });
   assert.equal(wsEvents.at(-1).type, 'TELEMETRY_DATA_SAVED');
@@ -1678,6 +1717,7 @@ test('21. [Data-01] Thêm & xoá cột động (/api/telemetry-data/:deviceId/me
   const addColRes = await invokeApp(app, {
     method: 'PUT',
     url: '/api/telemetry-data/1001/meter-control',
+    headers: { Authorization: `Bearer ${adminToken}` },
     body: {
       meter: { m1: 'Nhiệt độ phòng', m2: 'Độ ẩm phòng', m5: 'Công suất kW' },
       control: { m3: 'Đèn sảnh', m6: 'Máy lạnh sảnh' }
@@ -1691,6 +1731,7 @@ test('21. [Data-01] Thêm & xoá cột động (/api/telemetry-data/:deviceId/me
   const clearColRes = await invokeApp(app, {
     method: 'PUT',
     url: '/api/telemetry-data/2001/meter-control',
+    headers: { Authorization: `Bearer ${adminToken}` },
     body: { control: {} }
   });
   assert.equal(clearColRes.status, 200);
@@ -1702,6 +1743,7 @@ test('22. [Data-02] Hợp nhất trạng thái điều khiển từ 20 bản ghi
   await invokeApp(app, {
     method: 'POST',
     url: '/api/device-control',
+    headers: { Authorization: `Bearer ${adminToken}` },
     body: { device_code: 'DEV_ALPHA_T1', channel: 'm6', value: 24 }
   });
 
@@ -1720,7 +1762,8 @@ test('22. [Data-02] Hợp nhất trạng thái điều khiển từ 20 bản ghi
 test('23. [Data-03] Truy vấn lọc & phân trang GET /api/telemetry-data theo project_name, gateway_sn, search và limit', async () => {
   const byGw = await invokeApp(app, {
     method: 'GET',
-    url: '/api/telemetry-data?gateway_sn=GW_ALPHA_01&limit=2'
+    url: '/api/telemetry-data?gateway_sn=GW_ALPHA_01&limit=2',
+    headers: { Authorization: `Bearer ${adminToken}` }
   });
   assert.equal(byGw.status, 200);
   assert.ok(byGw.json.data.length <= 2);
@@ -1728,7 +1771,8 @@ test('23. [Data-03] Truy vấn lọc & phân trang GET /api/telemetry-data theo 
 
   const bySearch = await invokeApp(app, {
     method: 'GET',
-    url: `/api/telemetry-data?search=${encodeURIComponent('Nhà Máy B')}`
+    url: `/api/telemetry-data?search=${encodeURIComponent('Nhà Máy B')}`,
+    headers: { Authorization: `Bearer ${adminToken}` }
   });
   assert.equal(bySearch.status, 200);
   assert.ok(bySearch.json.data.every((r) => r.project_name === 'Dự Án Nhà Máy B'));
@@ -1741,13 +1785,15 @@ test('24. [Data-04] Quản lý ghi chú & xoá dữ liệu viễn trắc theo th
   const noteRes = await invokeApp(app, {
     method: 'PUT',
     url: `/api/telemetry-data/${tempDev.device_id}/note`,
+    headers: { Authorization: `Bearer ${adminToken}` },
     body: { note: 'Đã hiệu chuẩn cảm biến định kỳ' }
   });
   assert.equal(noteRes.status, 200);
 
   const delRes = await invokeApp(app, {
     method: 'DELETE',
-    url: `/api/telemetry-data/${tempDev.device_id}`
+    url: `/api/telemetry-data/${tempDev.device_id}`,
+    headers: { Authorization: `Bearer ${adminToken}` }
   });
   assert.equal(delRes.status, 200);
   assert.equal(
@@ -1765,7 +1811,6 @@ test('25. [Data-05] Kiểm thử hiệu năng chuẩn hoá 1,000 bản ghi lịc
       id,
       device_id: 1001,
       show: JSON.stringify({ m1: 24 + (i % 5), m3: 1 }),
-      raw_data: '{}',
       meter: i % 3 === 0 ? '[object Object]' : null,
       control: null,
       note: null,
@@ -1776,7 +1821,8 @@ test('25. [Data-05] Kiểm thử hiệu năng chuẩn hoá 1,000 bản ghi lịc
   const startMs = performance.now();
   const res = await invokeApp(app, {
     method: 'GET',
-    url: '/api/telemetry-data?device_code=DEV_ALPHA_T1&limit=1000'
+    url: '/api/telemetry-data?device_code=DEV_ALPHA_T1&limit=1000',
+    headers: { Authorization: `Bearer ${adminToken}` }
   });
   const elapsedMs = performance.now() - startMs;
 
@@ -1982,5 +2028,91 @@ test('32. [CMS-07] Thống kê truy cập (/api/visit) & Chịu tải đồng th
 
   const results = await Promise.all(burstTasks);
   assert.equal(results.filter(Boolean).length, 50);
+});
+
+test('33. [Law-01] Tuân thủ Luật BVDLCN 91/2025 & Luật ANM 116/2025: chặn truy cập không JWT, chặn giả mạo auth_ và cô lập chéo giữa các khách hàng', async () => {
+  // 1. Từ chối không có JWT trên các tuyến nhạy cảm
+  for (const [method, url] of [
+    ['GET', '/api/customer-projects'],
+    ['GET', '/api/telemetry-data'],
+    ['GET', '/api/consult'],
+    ['GET', '/api/simu'],
+    ['POST', '/api/device-control']
+  ]) {
+    const r = await invokeApp(app, { method, url, body: { device_code: 'DEV_ALPHA_T1', channel: 'm3', value: 1 } });
+    assert.equal(r.status, 401, `${method} ${url} phải trả 401 khi thiếu token`);
+  }
+
+  // 2. Từ chối tuyệt đối token giả dạng legacy auth_*
+  const fakeLegacy = await invokeApp(app, {
+    method: 'GET',
+    url: '/api/customer-projects',
+    headers: { Authorization: 'Bearer auth_1700000000000' }
+  });
+  assert.equal(fakeLegacy.status, 403);
+
+  // 3. Ẩn mật khẩu khách hàng trong phản hồi danh sách dự án
+  const adminProjRes = await invokeApp(app, {
+    method: 'GET',
+    url: '/api/customer-projects',
+    headers: { Authorization: `Bearer ${adminToken}` }
+  });
+  assert.equal(adminProjRes.status, 200);
+  assert.ok(adminProjRes.json.data.every((p) => p.customer_pass === 'Đã mã hoá (Bcrypt)'));
+
+  // 4. Cô lập tuyệt đối giữa Khách hàng A (location_id=10) và Khách hàng B (location_id=20)
+  const custLogin = await invokeApp(app, {
+    method: 'POST',
+    url: '/api/customer-login',
+    ip: '10.9.9.1',
+    body: { email: 'khach.a@3ahome.vn', password: 'PlainPassA' }
+  });
+  assert.equal(custLogin.status, 200);
+  const custAToken = custLogin.json.token;
+
+  // Khách hàng A cố tình truyền ?location_id=20 -> vẫn chỉ thấy location_id=10
+  const spoofTele = await invokeApp(app, {
+    method: 'GET',
+    url: '/api/telemetry-data?location_id=20',
+    headers: { Authorization: `Bearer ${custAToken}` }
+  });
+  assert.equal(spoofTele.status, 200);
+  assert.ok(spoofTele.json.data.every((r) => Number(r.location_id) === 10));
+
+  // Khách hàng A chỉ thấy đúng dự án của mình trong /api/customer-projects
+  const custAProj = await invokeApp(app, {
+    method: 'GET',
+    url: '/api/customer-projects',
+    headers: { Authorization: `Bearer ${custAToken}` }
+  });
+  assert.equal(custAProj.status, 200);
+  assert.ok(custAProj.json.data.length >= 1);
+  assert.ok(custAProj.json.data.every((p) => Number(p.id) === 10));
+
+  // Khách hàng A cố điều khiển thiết bị thuộc Khách hàng B -> bị chặn 403
+  const crossCtrl = await invokeApp(app, {
+    method: 'POST',
+    url: '/api/device-control',
+    headers: { Authorization: `Bearer ${custAToken}` },
+    body: { device_code: 'DEV_BETA_M1', channel: 'm3', value: 1 }
+  });
+  assert.equal(crossCtrl.status, 403);
+
+  // Khách hàng A điều khiển thiết bị của chính mình -> hợp lệ 200
+  const ownCtrl = await invokeApp(app, {
+    method: 'POST',
+    url: '/api/device-control',
+    headers: { Authorization: `Bearer ${custAToken}` },
+    body: { device_code: 'DEV_ALPHA_T1', channel: 'm3', value: 1 }
+  });
+  assert.equal(ownCtrl.status, 200);
+
+  // Khách hàng A không thể truy cập API quản trị nhân sự (GET /api/consult) -> 403
+  const custConsult = await invokeApp(app, {
+    method: 'GET',
+    url: '/api/consult',
+    headers: { Authorization: `Bearer ${custAToken}` }
+  });
+  assert.equal(custConsult.status, 403);
 });
 

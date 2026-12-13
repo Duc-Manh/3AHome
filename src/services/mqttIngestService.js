@@ -1,7 +1,16 @@
+import crypto from 'crypto';
 import { pool as defaultPool } from '../config/db.js';
 
+function safeTimingEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
 /**
- * Xác thực kết nối MQTT Client (Username & Password)
+ * Xác thực kết nối MQTT Client (Username & Password nghiêm ngặt, hỗ trợ mật khẩu riêng theo từng Gateway)
  */
 export function authenticateMqttClient(
   client,
@@ -14,16 +23,31 @@ export function authenticateMqttClient(
     options.requireAuth !== undefined
       ? Boolean(options.requireAuth)
       : process.env.MQTT_REQUIRE_AUTH !== 'false';
-  const mqttUser = options.mqttUser || process.env.MQTT_USER || '3ahome_gateway';
-  const mqttPassword = options.mqttPassword || process.env.MQTT_PASSWORD || '3ahome@2026';
+  const isProd = process.env.NODE_ENV === 'production';
+  const mqttUser = options.mqttUser || process.env.MQTT_USER || (isProd ? '' : '3ahome_gateway');
+  const mqttPassword = options.mqttPassword || process.env.MQTT_PASSWORD || (isProd ? '' : '3ahome@2026');
 
   if (!requireAuth) {
     return callback(null, true);
   }
+  const userStr = username ? String(username) : '';
   const passStr = password ? password.toString() : '';
-  const isMatch =
-    (username === mqttUser && passStr === mqttPassword) ||
-    Boolean(username && passStr && client && username === client.id);
+
+  let isMatch = Boolean(mqttUser && mqttPassword) &&
+    safeTimingEqual(userStr, mqttUser) &&
+    safeTimingEqual(passStr, mqttPassword);
+
+  // Hỗ trợ cấp tài khoản / mật khẩu riêng cho từng IoT Gateway qua biến môi trường MQTT_GATEWAY_CREDENTIALS (JSON map)
+  if (!isMatch && process.env.MQTT_GATEWAY_CREDENTIALS && userStr && passStr) {
+    try {
+      const gwCreds = JSON.parse(process.env.MQTT_GATEWAY_CREDENTIALS);
+      if (gwCreds && typeof gwCreds === 'object' && typeof gwCreds[userStr] === 'string') {
+        isMatch = safeTimingEqual(passStr, gwCreds[userStr]);
+      }
+    } catch {
+      // ignore invalid JSON
+    }
+  }
 
   if (isMatch) {
     callback(null, true);
@@ -189,8 +213,10 @@ export async function handleIncomingMqttTelemetry(
       [formattedDevCode]
     );
     let devId;
+    let resolvedGatewayId = null;
     if (devRows.length > 0) {
       devId = devRows[0].device_id;
+      resolvedGatewayId = devRows[0].gateway_id || null;
       if (!isCmdTopic && devRows[0].gateway_id) {
         dbPool
           .query("UPDATE gateways SET status = 'online', last_seen = NOW() WHERE gateway_id = ?", [
@@ -238,30 +264,21 @@ export async function handleIncomingMqttTelemetry(
         typeof data === 'object' && data !== null && data.device_name
           ? data.device_name
           : `Thiết bị ${formattedDevCode}`;
-      const devType =
-        typeof data === 'object' && data !== null && data.device_type
-          ? data.device_type
-          : 'sensor';
       const devFloor =
         typeof data === 'object' && data !== null && data.floor
           ? data.floor
           : 'Khu vực chính';
-      const devSlave =
-        typeof data === 'object' && data !== null && Number(data.slave_address) > 0
-          ? Number(data.slave_address)
-          : 1;
       const [insDev] = await dbPool.query(
-        'INSERT INTO devices (gateway_id, device_code, device_name, device_type, slave_address, floor) VALUES (?, ?, ?, ?, ?, ?)',
+        'INSERT INTO devices (gateway_id, device_code, device_name, floor) VALUES (?, ?, ?, ?)',
         [
           targetGatewayId,
           formattedDevCode,
           String(devName).slice(0, 100),
-          String(devType).slice(0, 50),
-          devSlave,
           String(devFloor).slice(0, 50)
         ]
       );
       devId = insDev.insertId;
+      resolvedGatewayId = targetGatewayId;
       if (!silent) {
         console.log(
           `✨ [MQTT Auto-Register] Đã tạo thiết bị mới [${formattedDevCode}] thuộc gateway_id=${targetGatewayId} (device_id: ${devId})!`
@@ -275,7 +292,12 @@ export async function handleIncomingMqttTelemetry(
     let existingMeter = null;
     let existingControl = null;
     let existingSetup = null;
+    let existingTimer = null;
+    let existingDeviceGroups = null;
+    let existingUnits = null;
+    let existingFeedback = null;
     let latestRowId = null;
+    let prevRowCount = 0;
     const normalizeMeterControl = (val) => {
       if (val === null || val === undefined) return null;
       if (typeof val === 'object') {
@@ -330,15 +352,20 @@ export async function handleIncomingMqttTelemetry(
     const mergedHistoricalShow = {};
     try {
       const [prevRows] = await dbPool.query(
-        'SELECT id, `show`, meter, control, setup FROM telemetry_data WHERE device_id = ? ORDER BY id DESC LIMIT 20',
+        'SELECT id, `show`, meter, control, setup, timer, device_groups, units, feedback FROM telemetry_data WHERE device_id = ? ORDER BY id DESC LIMIT 20',
         [devId]
       );
       if (prevRows.length > 0) {
+        prevRowCount = prevRows.length;
         latestRowId = prevRows[0].id;
         for (const pr of prevRows) {
           if (!existingMeter) existingMeter = normalizeMeterControl(pr.meter);
           if (!existingControl) existingControl = normalizeMeterControl(pr.control);
           if (!existingSetup) existingSetup = normalizeMeterControl(pr.setup);
+          if (!existingTimer) existingTimer = normalizeMeterControl(pr.timer);
+          if (!existingDeviceGroups) existingDeviceGroups = normalizeMeterControl(pr.device_groups);
+          if (!existingUnits) existingUnits = normalizeMeterControl(pr.units);
+          if (!existingFeedback) existingFeedback = normalizeMeterControl(pr.feedback);
           try {
             const rowShow =
               pr.show && typeof pr.show === 'string'
@@ -422,27 +449,32 @@ export async function handleIncomingMqttTelemetry(
       showObj[cmdChannel] = data;
     }
 
-    const rawPayload = {
-      device_code: formattedDevCode,
-      ...showObj
-    };
-
     const showJsonStr = JSON.stringify(showObj);
-    const rawJsonStr = JSON.stringify(rawPayload);
+
+    const isPlaceholderOnly =
+      !isCmdTopic &&
+      Boolean(latestRowId) &&
+      prevRowCount === 1 &&
+      Object.keys(prevShowObj).length === 0;
 
     let recordId = latestRowId;
     if (isCmdTopic && latestRowId) {
       await dbPool.query(
-        'UPDATE telemetry_data SET `show` = ?, raw_data = ?, recorded_at = recorded_at WHERE id = ?',
-        [showJsonStr, rawJsonStr, latestRowId]
+        'UPDATE telemetry_data SET `show` = ?, recorded_at = recorded_at WHERE id = ?',
+        [showJsonStr, latestRowId]
+      );
+    } else if (isPlaceholderOnly && latestRowId) {
+      await dbPool.query(
+        'UPDATE telemetry_data SET `show` = ?, recorded_at = NOW() WHERE id = ?',
+        [showJsonStr, latestRowId]
       );
     } else {
       const [insRes] = await dbPool.query(
         `
-        INSERT INTO telemetry_data (device_id, \`show\`, raw_data, meter, control, setup, recorded_at)
-        VALUES (?, ?, ?, ?, ?, ?, NOW())
+        INSERT INTO telemetry_data (device_id, \`show\`, meter, control, setup, timer, device_groups, units, feedback, recorded_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
       `,
-        [devId, showJsonStr, rawJsonStr, existingMeter, existingControl, existingSetup]
+        [devId, showJsonStr, existingMeter, existingControl, existingSetup, existingTimer, existingDeviceGroups, existingUnits, existingFeedback]
       );
       recordId = insRes.insertId;
     }
@@ -453,19 +485,38 @@ export async function handleIncomingMqttTelemetry(
       );
     }
 
+    let resolvedLocationId = null;
+    if (resolvedGatewayId) {
+      try {
+        const [gwLocRows] = await dbPool.query(
+          'SELECT location_id FROM gateways WHERE gateway_id = ? LIMIT 1',
+          [resolvedGatewayId]
+        );
+        if (gwLocRows && gwLocRows.length > 0 && gwLocRows[0].location_id != null) {
+          resolvedLocationId = Number(gwLocRows[0].location_id);
+        }
+      } catch {
+        // ignore if schema/mock omits location_id lookup
+      }
+    }
+
     const wsPayload = {
       type: 'TELEMETRY_DATA_SAVED',
       id: recordId || Date.now(),
       device_id: devId,
       device_code: formattedDevCode,
+      location_id: resolvedLocationId,
       topic,
       is_control_command: Boolean(isCmdTopic),
       show: showObj,
-      raw_data: rawPayload,
       measurements: showObj,
       meter: existingMeter,
       control: existingControl,
       setup: existingSetup,
+      timer: existingTimer,
+      device_groups: existingDeviceGroups,
+      units: existingUnits,
+      feedback: existingFeedback,
       recorded_at: new Date().toISOString()
     };
     broadcastWs(wsPayload);

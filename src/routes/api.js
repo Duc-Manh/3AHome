@@ -118,7 +118,12 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
   const router = express.Router();
 
   // Cấu hình JWT Secret Key & Quản lý phiên làm việc bảo mật
-  const JWT_SECRET = process.env.JWT_SECRET || '3ahome_smart_iot_secret_jwt_key_2026';
+  const JWT_SECRET =
+    process.env.JWT_SECRET ||
+    (process.env.NODE_ENV === 'production' ? '' : '3ahome_smart_iot_secret_jwt_key_2026');
+  if (process.env.NODE_ENV === 'production' && (!JWT_SECRET || JWT_SECRET.length < 16)) {
+    throw new Error('CRITICAL SECURITY: Biến môi trường JWT_SECRET bắt buộc phải được cấu hình (tối thiểu 16 ký tự) trên Production.');
+  }
 
   function parseCookies(req) {
     const list = {};
@@ -152,16 +157,11 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
     return null;
   }
 
-  // Middleware bảo vệ các tài nguyên yêu cầu người dùng/nhân sự đã đăng nhập
+  // Middleware bảo vệ các tài nguyên yêu cầu người dùng/nhân sự đã đăng nhập (bắt buộc JWT hợp lệ)
   const authenticateToken = (req, res, next) => {
     const token = extractToken(req);
     if (!token) {
       return res.status(401).json({ success: false, message: 'Yêu cầu đăng nhập để truy cập tài nguyên này.' });
-    }
-    // Hỗ trợ phiên chuyển giao cho token web cũ (bắt đầu bằng auth_)
-    if (typeof token === 'string' && token.startsWith('auth_')) {
-      req.user = { id: 0, role: 'staff', authen: 1 };
-      return next();
     }
     jwt.verify(token, JWT_SECRET, (err, decoded) => {
       if (err) {
@@ -170,6 +170,52 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
       req.user = decoded;
       next();
     });
+  };
+
+  // Middleware chỉ cho phép Nhân sự / Quản trị viên nội bộ (chặn tài khoản khách hàng truy cập dữ liệu toàn hệ thống)
+  const requireStaff = (req, res, next) => {
+    authenticateToken(req, res, () => {
+      const isStaff =
+        req.user &&
+        (req.user.role === 'staff' ||
+          req.user.role === 'admin' ||
+          Number(req.user.authen) === 1 ||
+          Number(req.user.authen) === 2);
+      if (isStaff) {
+        return next();
+      }
+      return res.status(403).json({
+        success: false,
+        message: 'Tài khoản không có quyền nhân sự / quản trị để thực hiện thao tác này.'
+      });
+    });
+  };
+
+  // Middleware xác thực Webhook IoT HTTP (chấp nhận JWT hợp lệ HOẶC khóa x-gateway-key/x-api-key)
+  const authenticateTelemetryIngest = (req, res, next) => {
+    const configuredKey = (process.env.IOT_WEBHOOK_KEY || '').trim();
+    const providedKey = String(req.headers['x-gateway-key'] || req.headers['x-api-key'] || '').trim();
+    if (configuredKey && providedKey && providedKey === configuredKey) {
+      req.user = { id: 0, role: 'gateway' };
+      return next();
+    }
+    const token = extractToken(req);
+    if (token) {
+      return jwt.verify(token, JWT_SECRET, (err, decoded) => {
+        if (err) {
+          return res.status(403).json({ success: false, message: 'Token xác thực không hợp lệ.' });
+        }
+        req.user = decoded;
+        return next();
+      });
+    }
+    if (process.env.NODE_ENV === 'production' || configuredKey) {
+      return res.status(401).json({
+        success: false,
+        message: 'Yêu cầu khóa xác thực IoT Gateway (x-gateway-key) hoặc JWT Token.'
+      });
+    }
+    return next();
   };
 
   // Middleware bảo vệ các tài nguyên quản trị cao cấp chỉ dành cho Quản trị viên (Admin authen = 1)
@@ -323,8 +369,8 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
     }
   });
 
-  // 5. Lấy danh sách Logs hoạt động
-  router.get('/logs', async (req, res) => {
+  // 5. Lấy danh sách Logs hoạt động (yêu cầu Nhân sự/Admin)
+  router.get('/logs', requireStaff, async (req, res) => {
     try {
       const [rows] = await pool.query('SELECT * FROM activity_logs ORDER BY id DESC LIMIT 50');
       res.json(rows);
@@ -334,7 +380,7 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
   });
 
   // 6. Quản lý người dùng phòng mô phỏng 3D (Bảng simu trong database 3ahome)
-  router.get('/simu', async (req, res) => {
+  router.get('/simu', requireStaff, async (req, res) => {
     try {
       const [rows] = await pool.query('SELECT * FROM simu ORDER BY id DESC');
       res.json({ success: true, data: rows });
@@ -635,8 +681,8 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
       if (gatewayIds.length > 0) {
         const placeholders = gatewayIds.map(() => '?').join(',');
         const [devs] = await pool.query(
-          `SELECT d.device_id, d.device_code, d.device_name, d.device_type, d.slave_address, d.floor,
-                  t.\`show\`, t.raw_data, t.meter, t.control, t.setup, t.recorded_at
+          `SELECT d.device_id, d.device_code, d.device_name, d.floor,
+                  t.\`show\`, t.meter, t.control, t.setup, t.timer, t.device_groups, t.units, t.feedback, t.recorded_at
            FROM devices d
            LEFT JOIN telemetry_data t
              ON t.id = (
@@ -647,7 +693,7 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
                LIMIT 1
              )
            WHERE d.gateway_id IN (${placeholders})
-           ORDER BY d.slave_address ASC, d.device_id ASC`,
+           ORDER BY d.device_id ASC`,
           gatewayIds
         );
         devices = devs;
@@ -692,18 +738,23 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
     }
   });
 
-  // 7.2. API Lấy thông tin tài khoản dự án khách hàng (từ bảng locations)
-  router.get('/customer-profile', async (req, res) => {
+  // 7.2. API Lấy thông tin tài khoản dự án khách hàng (bắt buộc JWT & cô lập theo đúng tài khoản khách hàng)
+  router.get('/customer-profile', authenticateToken, async (req, res) => {
     try {
       await ensureIotTables();
-      const email = (req.query.email || '').trim().toLowerCase();
       let query = 'SELECT location_id, location_name, address, customer_name, customer_phone, customer_email, status, created_at FROM locations';
       let params = [];
-      if (email) {
-        query += ' WHERE LOWER(customer_email) = ? LIMIT 1';
-        params.push(email);
+      if (req.user && req.user.role === 'customer') {
+        query += ' WHERE location_id = ? LIMIT 1';
+        params.push(Number(req.user.id));
       } else {
-        query += ' ORDER BY location_id DESC LIMIT 1';
+        const email = (req.query.email || '').trim().toLowerCase();
+        if (email) {
+          query += ' WHERE LOWER(customer_email) = ? LIMIT 1';
+          params.push(email);
+        } else {
+          query += ' ORDER BY location_id DESC LIMIT 1';
+        }
       }
       const [rows] = await pool.query(query, params);
       if (rows.length === 0) {
@@ -1400,7 +1451,7 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
     }
   });
 
-  router.get('/consult', async (req, res) => {
+  router.get('/consult', requireStaff, async (req, res) => {
     try {
       const [rows] = await pool.query('SELECT * FROM consult ORDER BY id DESC');
       res.json({ success: true, data: rows });
@@ -2098,23 +2149,35 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
           gateway_id INT NOT NULL,
           device_code VARCHAR(100) NOT NULL UNIQUE,
           device_name VARCHAR(255) NOT NULL,
-          device_type VARCHAR(50) DEFAULT 'sensor',
-          slave_address INT DEFAULT 1,
           floor VARCHAR(100) DEFAULT 'Khu vực chính',
           created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
           CONSTRAINT fk_devices_gateway FOREIGN KEY (gateway_id) REFERENCES gateways (gateway_id) ON DELETE CASCADE
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `);
 
+      // Tự động xóa cột device_type và slave_address khỏi bảng devices nếu vẫn còn tồn tại trong DB cũ
+      try {
+        const [devCols] = await pool.query('SHOW COLUMNS FROM devices');
+        if (devCols.some((c) => c.Field === 'device_type')) {
+          await pool.query('ALTER TABLE devices DROP COLUMN device_type');
+        }
+        if (devCols.some((c) => c.Field === 'slave_address')) {
+          await pool.query('ALTER TABLE devices DROP COLUMN slave_address');
+        }
+      } catch { /* ignore */ }
+
       await pool.query(`
         CREATE TABLE IF NOT EXISTS telemetry_data (
           id BIGINT AUTO_INCREMENT PRIMARY KEY,
           device_id INT NOT NULL,
           \`show\` TEXT DEFAULT NULL,
-          raw_data TEXT DEFAULT NULL,
           meter TEXT DEFAULT NULL,
           control TEXT DEFAULT NULL,
           setup TEXT DEFAULT NULL,
+          timer TEXT DEFAULT NULL,
+          device_groups TEXT DEFAULT NULL,
+          units TEXT DEFAULT NULL,
+          feedback TEXT DEFAULT NULL,
           recorded_at DATETIME DEFAULT CURRENT_TIMESTAMP,
           INDEX idx_telemetry_dev_time (device_id, recorded_at),
           INDEX idx_telemetry_time (recorded_at),
@@ -2122,7 +2185,7 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
       `);
 
-      // Tự động nâng cấp bảng telemetry_data: thêm cột id (nếu chưa có), `show`, raw_data, meter, control, setup và xoá các cột cũ temperature, humidity, power, voltage, current, note
+      // Tự động nâng cấp bảng telemetry_data: thêm cột id (nếu chưa có), `show`, meter, control, setup, timer, device_groups và xoá các cột cũ temperature, humidity, power, voltage, current, note, raw_data
       try {
         const [tdCols] = await pool.query('SHOW COLUMNS FROM telemetry_data');
         const tdColNames = tdCols.map((c) => c.Field);
@@ -2136,10 +2199,13 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
 
         const dataColsToAdd = [
           { name: 'show', def: '`show` TEXT DEFAULT NULL' },
-          { name: 'raw_data', def: 'raw_data TEXT DEFAULT NULL' },
           { name: 'meter', def: 'meter TEXT DEFAULT NULL' },
           { name: 'control', def: 'control TEXT DEFAULT NULL' },
-          { name: 'setup', def: 'setup TEXT DEFAULT NULL' }
+          { name: 'setup', def: 'setup TEXT DEFAULT NULL' },
+          { name: 'timer', def: 'timer TEXT DEFAULT NULL' },
+          { name: 'device_groups', def: 'device_groups TEXT DEFAULT NULL' },
+          { name: 'units', def: 'units TEXT DEFAULT NULL' },
+          { name: 'feedback', def: 'feedback TEXT DEFAULT NULL' }
         ];
         for (const col of dataColsToAdd) {
           if (!tdColNames.includes(col.name)) {
@@ -2160,7 +2226,7 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
           }
         }
 
-        const oldColsToDrop = ['temperature', 'humidity', 'power', 'voltage', 'current', 'note'];
+        const oldColsToDrop = ['temperature', 'humidity', 'power', 'voltage', 'current', 'note', 'raw_data'];
         for (const colName of oldColsToDrop) {
           if (tdColNames.includes(colName)) {
             try {
@@ -2187,8 +2253,8 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
         if (thTables.length > 0) {
           try {
             await pool.query(`
-              INSERT INTO telemetry_data (device_id, \`show\`, raw_data, recorded_at)
-              SELECT device_id, \`show\`, raw_data, recorded_at FROM telemetry_history
+              INSERT INTO telemetry_data (device_id, \`show\`, recorded_at)
+              SELECT device_id, \`show\`, recorded_at FROM telemetry_history
             `);
           } catch {
             // ignore
@@ -2213,15 +2279,15 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
         `, [l1.insertId]);
         const g1Id = g1.insertId;
         await pool.query(`
-          INSERT INTO devices (gateway_id, device_code, device_name, device_type, slave_address, floor) VALUES
-          (?, 'TEMP_T1_01', 'Cảm biến nhiệt độ CB Tầng 1', 'sensor', 1, 'Tầng 1'),
-          (?, 'EM_T1_01', 'Công tơ điện thông minh Tầng 1', 'sensor', 2, 'Tầng 1'),
-          (?, 'TEMP_T2_01', 'Cảm biến nhiệt độ CB Tầng 2', 'sensor', 3, 'Tầng 2'),
-          (?, 'EM_T2_01', 'Công tơ điện thông minh Tầng 2', 'sensor', 4, 'Tầng 2'),
-          (?, 'TEMP_T3_01', 'Cảm biến nhiệt độ CB Tầng 3', 'sensor', 5, 'Tầng 3'),
-          (?, 'EM_T3_01', 'Công tơ điện thông minh Tầng 3', 'sensor', 6, 'Tầng 3'),
-          (?, 'TEMP_T4_01', 'Cảm biến nhiệt độ CB Tầng 4', 'sensor', 7, 'Tầng 4'),
-          (?, 'EM_T4_01', 'Công tơ điện thông minh Tầng 4', 'sensor', 8, 'Tầng 4')
+          INSERT INTO devices (gateway_id, device_code, device_name, floor) VALUES
+          (?, 'TEMP_T1_01', 'Cảm biến nhiệt độ CB Tầng 1', 'Tầng 1'),
+          (?, 'EM_T1_01', 'Công tơ điện thông minh Tầng 1', 'Tầng 1'),
+          (?, 'TEMP_T2_01', 'Cảm biến nhiệt độ CB Tầng 2', 'Tầng 2'),
+          (?, 'EM_T2_01', 'Công tơ điện thông minh Tầng 2', 'Tầng 2'),
+          (?, 'TEMP_T3_01', 'Cảm biến nhiệt độ CB Tầng 3', 'Tầng 3'),
+          (?, 'EM_T3_01', 'Công tơ điện thông minh Tầng 3', 'Tầng 3'),
+          (?, 'TEMP_T4_01', 'Cảm biến nhiệt độ CB Tầng 4', 'Tầng 4'),
+          (?, 'EM_T4_01', 'Công tơ điện thông minh Tầng 4', 'Tầng 4')
         `, [g1Id, g1Id, g1Id, g1Id, g1Id, g1Id, g1Id, g1Id]);
 
         // Dự án 2: Căn Hộ Duplex Sunshine City
@@ -2235,12 +2301,12 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
         `, [l2.insertId]);
         const g2Id = g2.insertId;
         await pool.query(`
-          INSERT INTO devices (gateway_id, device_code, device_name, device_type, slave_address, floor) VALUES
-          (?, 'LIGHT_PK_01', 'Hệ thống đèn Phòng Khách', 'light', 1, 'Phòng Khách'),
-          (?, 'AC_PK_01', 'Điều hòa Phòng Khách', 'ac', 2, 'Phòng Khách'),
-          (?, 'FAN_BEP_01', 'Quạt hút mùi Bếp', 'motor', 3, 'Bếp'),
-          (?, 'AC_PN1_01', 'Điều hòa Phòng Ngủ Master', 'ac', 4, 'Phòng Ngủ 1'),
-          (?, 'LIGHT_PN2_01', 'Đèn chiếu sáng Phòng Ngủ 2', 'light', 5, 'Phòng Ngủ 2')
+          INSERT INTO devices (gateway_id, device_code, device_name, floor) VALUES
+          (?, 'LIGHT_PK_01', 'Hệ thống đèn Phòng Khách', 'Phòng Khách'),
+          (?, 'AC_PK_01', 'Điều hòa Phòng Khách', 'Phòng Khách'),
+          (?, 'FAN_BEP_01', 'Quạt hút mùi Bếp', 'Bếp'),
+          (?, 'AC_PN1_01', 'Điều hòa Phòng Ngủ Master', 'Phòng Ngủ 1'),
+          (?, 'LIGHT_PN2_01', 'Đèn chiếu sáng Phòng Ngủ 2', 'Phòng Ngủ 2')
         `, [g2Id, g2Id, g2Id, g2Id, g2Id]);
 
         // Dự án 3: TechHub Tower
@@ -2254,9 +2320,9 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
         `, [l3.insertId]);
         const g3Id = g3.insertId;
         await pool.query(`
-          INSERT INTO devices (gateway_id, device_code, device_name, device_type, slave_address, floor) VALUES
-          (?, 'FAN_HVAC_B1', 'Quạt thông gió Tầng Hầm', 'motor', 1, 'Tầng Hầm'),
-          (?, 'EM_SANH_01', 'Công tơ tổng Sảnh Tầng 1', 'sensor', 2, 'Sảnh Tầng 1')
+          INSERT INTO devices (gateway_id, device_code, device_name, floor) VALUES
+          (?, 'FAN_HVAC_B1', 'Quạt thông gió Tầng Hầm', 'Tầng Hầm'),
+          (?, 'EM_SANH_01', 'Công tơ tổng Sảnh Tầng 1', 'Sảnh Tầng 1')
         `, [g3Id, g3Id]);
       }
     } catch (err) {
@@ -2270,10 +2336,13 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
   // Gọi ensureIotTables khi khởi tạo router
   ensureIotTables();
 
-  // 1. Lấy danh sách toàn bộ dự án kèm thông tin Gateway và Devices từ Database
-  router.get('/customer-projects', async (req, res) => {
+  // 1. Lấy danh sách dự án kèm thông tin Gateway và Devices từ Database (yêu cầu JWT & cô lập theo khách hàng)
+  router.get('/customer-projects', authenticateToken, async (req, res) => {
     try {
       await ensureIotTables();
+      const isCustomer = req.user && req.user.role === 'customer';
+      const locWhere = isCustomer ? 'WHERE l.location_id = ?' : '';
+      const locParams = isCustomer ? [Number(req.user.id)] : [];
       const [locations] = await pool.query(`
         SELECT 
           l.location_id AS id,
@@ -2292,8 +2361,9 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
           g.last_seen AS lastSeen
         FROM locations l
         LEFT JOIN gateways g ON l.location_id = g.location_id
+        ${locWhere}
         ORDER BY l.location_id DESC
-      `);
+      `, locParams);
 
       const [allDevices] = await pool.query(`
         SELECT 
@@ -2301,12 +2371,10 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
           gateway_id AS gatewayId,
           device_code,
           device_name,
-          device_type,
-          slave_address,
           COALESCE(floor, 'Khu vực chính') AS location_name,
           DATE_FORMAT(created_at, '%Y-%m-%d') AS created_at
         FROM devices
-        ORDER BY slave_address ASC, device_id ASC
+        ORDER BY device_id ASC
       `);
 
       // Gộp devices vào từng location
@@ -2318,7 +2386,7 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
           address: loc.address,
           phone: loc.phone,
           email: loc.email,
-          customer_pass: loc.customer_pass || '3AH@me',
+          customer_pass: 'Đã mã hoá (Bcrypt)',
           status: loc.status || 'installing',
           createdAt: loc.createdAt,
           gateway: {
@@ -2330,8 +2398,6 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
             id: d.id,
             device_code: d.device_code,
             device_name: d.device_name,
-            device_type: d.device_type,
-            slave_address: d.slave_address,
             location_name: d.location_name,
             created_at: d.created_at
           }))
@@ -2362,7 +2428,7 @@ function generateUniqueCustomerPassword() {
 }
 
   // 2. Tạo mới dự án vào Database (locations -> gateways -> devices) (Yêu cầu đăng nhập)
-  router.post('/customer-projects', authenticateToken, async (req, res) => {
+  router.post('/customer-projects', requireStaff, async (req, res) => {
     const { projectName, address, phone, email, customer_pass, customer_raw_pass, gateway, status, devices } = req.body;
     try {
       await ensureIotTables();
@@ -2416,11 +2482,41 @@ function generateUniqueCustomerPassword() {
       // Thêm danh mục devices nếu có
       if (gatewayId && Array.isArray(devices) && devices.length > 0) {
         for (const dev of devices) {
-          await pool.query(`
-            INSERT INTO devices (gateway_id, device_code, device_name, device_type, slave_address, floor)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON DUPLICATE KEY UPDATE device_name = VALUES(device_name), slave_address = VALUES(slave_address), floor = VALUES(floor)
-          `, [gatewayId, dev.device_code.toUpperCase(), dev.device_name, dev.device_type || 'sensor', Number(dev.slave_address) || 1, dev.location_name || dev.floor || 'Khu vực chính']);
+          const formattedCode = dev.device_code.toUpperCase();
+          const [devRes] = await pool.query(`
+            INSERT INTO devices (gateway_id, device_code, device_name, floor)
+            VALUES (?, ?, ?, ?)
+            ON DUPLICATE KEY UPDATE device_name = VALUES(device_name), floor = VALUES(floor)
+          `, [gatewayId, formattedCode, dev.device_name, dev.location_name || dev.floor || 'Khu vực chính']);
+
+          // Tự động khởi tạo 1 hàng trống trong telemetry_data để kỹ sư có thể cấu hình kênh ngay trên DashOperate / EmployOperate
+          let createdDevId = Number(devRes?.insertId || 0);
+          if (!createdDevId) {
+            const [lookupDev] = await pool.query(
+              'SELECT device_id FROM devices WHERE device_code = ? LIMIT 1',
+              [formattedCode]
+            );
+            if (lookupDev && lookupDev.length > 0) {
+              createdDevId = Number(lookupDev[0].device_id);
+            }
+          }
+          if (createdDevId > 0) {
+            try {
+              await ensureIotTables();
+              const [existingTele] = await pool.query(
+                'SELECT id FROM telemetry_data WHERE device_id = ? LIMIT 1',
+                [createdDevId]
+              );
+              if (!existingTele || existingTele.length === 0) {
+                await pool.query(
+                  'INSERT INTO telemetry_data (device_id, `show`, meter, control, setup, timer, recorded_at) VALUES (?, ?, ?, ?, ?, ?, NOW())',
+                  [createdDevId, '{}', null, null, null, null]
+                );
+              }
+            } catch {
+              // ignore init telemetry error
+            }
+          }
         }
         // Tự động cập nhật quantity_out, quantity_remain, status trong bảng storage
         await pool.query(`
@@ -2452,7 +2548,7 @@ function generateUniqueCustomerPassword() {
   });
 
   // 2.1. API gửi email tài khoản khách hàng thủ công (Yêu cầu đăng nhập)
-  router.post('/customer-projects/send-account-mail', authenticateToken, async (req, res) => {
+  router.post('/customer-projects/send-account-mail', requireStaff, async (req, res) => {
     const { email, projectName, password } = req.body;
     try {
       const result = await sendCustomerAccountMail({
@@ -2468,7 +2564,7 @@ function generateUniqueCustomerPassword() {
   });
 
   // 2.2. API cấp lại mật khẩu ngẫu nhiên mới cho dự án khách hàng (Yêu cầu đăng nhập Admin / Nhân sự)
-  router.post('/customer-projects/:id/reset-password', authenticateToken, async (req, res) => {
+  router.post('/customer-projects/:id/reset-password', requireStaff, async (req, res) => {
     const { id } = req.params;
     try {
       await ensureIotTables();
@@ -2516,7 +2612,7 @@ function generateUniqueCustomerPassword() {
   });
 
   // 3. Cập nhật thông tin dự án & Gateway (Yêu cầu đăng nhập)
-  router.put('/customer-projects/:id', authenticateToken, async (req, res) => {
+  router.put('/customer-projects/:id', requireStaff, async (req, res) => {
     const { id } = req.params;
     const { projectName, address, phone, email, customer_pass, gateway, status } = req.body;
     try {
@@ -2541,7 +2637,7 @@ function generateUniqueCustomerPassword() {
   });
 
   // 4. Xóa dự án khỏi Database (xóa các hàng liên quan trong devices, gateways và locations) (Yêu cầu đăng nhập)
-  router.delete('/customer-projects/:id', authenticateToken, async (req, res) => {
+  router.delete('/customer-projects/:id', requireStaff, async (req, res) => {
     const { id } = req.params;
     try {
       // 1. Tìm các gateway liên quan đến dự án này
@@ -2555,6 +2651,21 @@ function generateUniqueCustomerPassword() {
       }
       // 4. Xóa dự án khỏi bảng locations
       await pool.query('DELETE FROM locations WHERE location_id = ?', [id]);
+      // 5. Cập nhật lại số lượng tồn kho bảng storage sau khi xóa devices
+      try {
+        await pool.query(`
+          UPDATE storage s
+          SET 
+            s.quantity_out = (SELECT COUNT(*) FROM devices d WHERE UPPER(TRIM(d.device_code)) = UPPER(TRIM(s.device_code))),
+            s.quantity_remain = GREATEST(0, s.quantity - (SELECT COUNT(*) FROM devices d WHERE UPPER(TRIM(d.device_code)) = UPPER(TRIM(s.device_code)))),
+            s.status = CASE 
+              WHEN (s.quantity - (SELECT COUNT(*) FROM devices d WHERE UPPER(TRIM(d.device_code)) = UPPER(TRIM(s.device_code)))) > 0 THEN '1' 
+              ELSE '2' 
+            END
+        `);
+      } catch {
+        // ignore
+      }
 
       res.json({ success: true, message: 'Đã xóa toàn bộ dự án, Gateway và Devices liên quan khỏi database thành công' });
     } catch (err) {
@@ -2563,9 +2674,9 @@ function generateUniqueCustomerPassword() {
   });
 
   // 5. Thêm thiết bị mới vào Gateway của Dự án (Yêu cầu đăng nhập)
-  router.post('/customer-projects/:id/devices', authenticateToken, async (req, res) => {
+  router.post('/customer-projects/:id/devices', requireStaff, async (req, res) => {
     const { id } = req.params;
-    const { device_code, device_name, device_type, slave_address, floor, location_name } = req.body;
+    const { device_code, device_name, floor, location_name } = req.body;
     try {
       const [gws] = await pool.query('SELECT gateway_id FROM gateways WHERE location_id = ?', [id]);
       if (gws.length === 0) {
@@ -2573,9 +2684,28 @@ function generateUniqueCustomerPassword() {
       }
       const gatewayId = gws[0].gateway_id;
       const [result] = await pool.query(`
-        INSERT INTO devices (gateway_id, device_code, device_name, device_type, slave_address, floor)
-        VALUES (?, ?, ?, ?, ?, ?)
-      `, [gatewayId, device_code.toUpperCase(), device_name, device_type || 'sensor', Number(slave_address) || 1, floor || location_name || 'Khu vực chính']);
+        INSERT INTO devices (gateway_id, device_code, device_name, floor)
+        VALUES (?, ?, ?, ?)
+      `, [gatewayId, device_code.toUpperCase(), device_name, floor || location_name || 'Khu vực chính']);
+
+      const createdDevId = Number(result?.insertId || 0);
+      if (createdDevId > 0) {
+        try {
+          await ensureIotTables();
+          const [existingTele] = await pool.query(
+            'SELECT id FROM telemetry_data WHERE device_id = ? LIMIT 1',
+            [createdDevId]
+          );
+          if (!existingTele || existingTele.length === 0) {
+            await pool.query(
+              'INSERT INTO telemetry_data (device_id, `show`, meter, control, setup, timer, recorded_at) VALUES (?, ?, ?, ?, ?, ?, NOW())',
+              [createdDevId, '{}', null, null, null, null]
+            );
+          }
+        } catch {
+          // ignore init telemetry error
+        }
+      }
 
       res.json({ success: true, message: 'Đã thêm thiết bị vào database', deviceId: result.insertId });
     } catch (err) {
@@ -2584,7 +2714,7 @@ function generateUniqueCustomerPassword() {
   });
 
   // 6. Xóa thiết bị khỏi database (Yêu cầu đăng nhập)
-  router.delete('/customer-devices/:deviceId', authenticateToken, async (req, res) => {
+  router.delete('/customer-devices/:deviceId', requireStaff, async (req, res) => {
     const { deviceId } = req.params;
     try {
       await pool.query('DELETE FROM devices WHERE device_id = ?', [deviceId]);
@@ -2595,7 +2725,7 @@ function generateUniqueCustomerPassword() {
   });
 
   // 7. Nhận số liệu viễn trắc (Telemetry) từ Gateway / Cảm biến / MQTTX lưu vào bảng telemetry_data (Upsert 1 hàng/device_id)
-  router.post('/telemetry-data', async (req, res) => {
+  router.post('/telemetry-data', authenticateTelemetryIngest, async (req, res) => {
     const { device_code, device_id, gateway_sn, param_name, param_value, measurements } = req.body;
     try {
       let targetDeviceId = device_id;
@@ -2653,8 +2783,8 @@ function generateUniqueCustomerPassword() {
             }
           }
           const [insDev] = await pool.query(
-            'INSERT INTO devices (gateway_id, device_code, device_name, device_type, slave_address, floor) VALUES (?, ?, ?, ?, 1, ?)',
-            [targetGwId, cleanDevCode, `Thiết bị ${cleanDevCode}`, 'sensor', 'Khu vực chính']
+            'INSERT INTO devices (gateway_id, device_code, device_name, floor) VALUES (?, ?, ?, ?)',
+            [targetGwId, cleanDevCode, `Thiết bị ${cleanDevCode}`, 'Khu vực chính']
           );
           targetDeviceId = insDev.insertId;
         }
@@ -2716,20 +2846,28 @@ function generateUniqueCustomerPassword() {
         return set;
       };
 
-      // Giữ lại giá trị meter, control, setup và trạng thái kênh điều khiển gần nhất của thiết bị
+      // Giữ lại giá trị meter, control, setup, timer, device_groups và trạng thái kênh điều khiển gần nhất của thiết bị
       let existingMeter = null;
       let existingControl = null;
       let existingSetup = null;
+      let existingTimer = null;
+      let existingDeviceGroups = null;
+      let existingUnits = null;
+      let existingFeedback = null;
       const mergedHistoricalShow = {};
       try {
         const [prevRows] = await pool.query(
-          'SELECT `show`, meter, control, setup FROM telemetry_data WHERE device_id = ? ORDER BY id DESC LIMIT 20',
+          'SELECT `show`, meter, control, setup, timer, device_groups, units, feedback FROM telemetry_data WHERE device_id = ? ORDER BY id DESC LIMIT 20',
           [targetDeviceId]
         );
         for (const pr of prevRows) {
           if (!existingMeter) existingMeter = normalizeDbMeterControl(pr.meter);
           if (!existingControl) existingControl = normalizeDbMeterControl(pr.control);
           if (!existingSetup) existingSetup = normalizeDbMeterControl(pr.setup);
+          if (!existingTimer) existingTimer = normalizeDbMeterControl(pr.timer);
+          if (!existingDeviceGroups) existingDeviceGroups = normalizeDbMeterControl(pr.device_groups);
+          if (!existingUnits) existingUnits = normalizeDbMeterControl(pr.units);
+          if (!existingFeedback) existingFeedback = normalizeDbMeterControl(pr.feedback);
           try {
             const rowShow =
               pr.show && typeof pr.show === 'string'
@@ -2795,53 +2933,69 @@ function generateUniqueCustomerPassword() {
         }
       }
 
-      const rawPayload = {
-        device_code: device_code ? String(device_code).toUpperCase() : `DEV_${targetDeviceId}`,
-        ...showObj
-      };
-
       const showJsonStr = JSON.stringify(showObj);
-      const rawJsonStr = JSON.stringify(rawPayload);
 
       const [insRes] = await pool.query(`
-        INSERT INTO telemetry_data (device_id, \`show\`, raw_data, meter, control, setup, recorded_at)
-        VALUES (?, ?, ?, ?, ?, ?, NOW())
+        INSERT INTO telemetry_data (device_id, \`show\`, meter, control, setup, timer, device_groups, units, feedback, recorded_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
       `, [
         targetDeviceId,
         showJsonStr,
-        rawJsonStr,
         existingMeter,
         existingControl,
-        existingSetup
+        existingSetup,
+        existingTimer,
+        existingDeviceGroups,
+        existingUnits,
+        existingFeedback
       ]);
 
       const nowIso = new Date().toISOString();
       if (broadcastWs) {
+        let resolvedLocationId = null;
+        try {
+          const [locRows] = await pool.query(
+            `SELECT g.location_id FROM devices d LEFT JOIN gateways g ON d.gateway_id = g.gateway_id WHERE d.device_id = ? LIMIT 1`,
+            [targetDeviceId]
+          );
+          if (locRows && locRows.length > 0 && locRows[0].location_id != null) {
+            resolvedLocationId = Number(locRows[0].location_id);
+          }
+        } catch {
+          // ignore
+        }
         broadcastWs({
           type: 'TELEMETRY_DATA_SAVED',
           id: insRes.insertId || Date.now(),
           device_id: targetDeviceId,
           device_code: device_code ? String(device_code).toUpperCase() : `DEV_${targetDeviceId}`,
+          location_id: resolvedLocationId,
           is_control_command: false,
           show: showObj,
-          raw_data: rawPayload,
           measurements: showObj,
           meter: existingMeter,
           control: existingControl,
           setup: existingSetup,
+          timer: existingTimer,
+          device_groups: existingDeviceGroups,
+          units: existingUnits,
+          feedback: existingFeedback,
           recorded_at: nowIso
         });
       }
 
-      res.json({ success: true, message: 'Đã lưu số liệu đo đạc vào bảng telemetry_data thành công', device_id: targetDeviceId, show: showObj, raw_data: rawPayload, meter: existingMeter, control: existingControl, setup: existingSetup });
+      res.json({ success: true, message: 'Đã lưu số liệu đo đạc vào bảng telemetry_data thành công', device_id: targetDeviceId, show: showObj, meter: existingMeter, control: existingControl, setup: existingSetup, timer: existingTimer, device_groups: existingDeviceGroups, units: existingUnits, feedback: existingFeedback });
     } catch (err) {
       res.status(500).json({ success: false, message: err.message });
     }
   });
 
-  // 8. Lấy danh sách số liệu đo từ bảng telemetry_data (JOIN với devices, gateways, locations)
-  router.get('/telemetry-data', async (req, res) => {
+  // 8. Lấy danh sách số liệu đo từ bảng telemetry_data (bắt buộc JWT & cô lập tuyệt đối theo location_id của khách hàng)
+  router.get('/telemetry-data', authenticateToken, async (req, res) => {
     const { device_code, location_id, gateway_sn, project_name, device_ids, search, order = 'DESC', limit = 500 } = req.query;
+    const isCustomer = req.user && req.user.role === 'customer';
+    const effectiveLocationId = isCustomer ? Number(req.user.id) : location_id;
+    const effectiveProjectName = isCustomer ? undefined : project_name;
     try {
       await ensureIotTables();
       let sql = `
@@ -2850,8 +3004,6 @@ function generateUniqueCustomerPassword() {
           t.device_id,
           d.device_code,
           d.device_name,
-          d.device_type,
-          d.slave_address,
           d.floor,
           g.gateway_id,
           g.gateway_sn,
@@ -2861,10 +3013,13 @@ function generateUniqueCustomerPassword() {
           COALESCE(l.location_name, 'Dự án nội bộ') AS project_name,
           l.address AS project_address,
           t.\`show\`,
-          t.raw_data,
           t.meter,
           t.control,
           t.setup,
+          t.timer,
+          t.device_groups,
+          t.units,
+          t.feedback,
           DATE_FORMAT(t.recorded_at, '%Y-%m-%d %H:%i:%s') AS recorded_at,
           DATE_FORMAT(t.recorded_at, '%H:%i %d/%m') AS time_label
         FROM telemetry_data t
@@ -2874,13 +3029,13 @@ function generateUniqueCustomerPassword() {
         WHERE 1=1
       `;
       const params = [];
-      if (project_name && project_name !== 'all') {
+      if (effectiveProjectName && effectiveProjectName !== 'all') {
         sql += ' AND l.location_name = ?';
-        params.push(String(project_name));
+        params.push(String(effectiveProjectName));
       }
-      if (location_id && location_id !== 'all') {
+      if (effectiveLocationId && effectiveLocationId !== 'all') {
         sql += ' AND l.location_id = ?';
-        params.push(Number(location_id));
+        params.push(Number(effectiveLocationId));
       }
       if (device_code) {
         sql += ' AND d.device_code = ?';
@@ -2935,13 +3090,21 @@ function generateUniqueCustomerPassword() {
       const latestMeterByDev = new Map();
       const latestControlByDev = new Map();
       const latestSetupByDev = new Map();
+      const latestTimerByDev = new Map();
+      const latestDeviceGroupsByDev = new Map();
+      const latestUnitsByDev = new Map();
+      const latestFeedbackByDev = new Map();
       try {
         const [mcRows] = await pool.query(`
-          SELECT device_id, meter, control, setup
+          SELECT device_id, meter, control, setup, timer, device_groups, units, feedback
           FROM telemetry_data
           WHERE (meter IS NOT NULL AND meter <> '')
              OR (control IS NOT NULL AND control <> '')
              OR (setup IS NOT NULL AND setup <> '')
+             OR (timer IS NOT NULL AND timer <> '')
+             OR (device_groups IS NOT NULL AND device_groups <> '')
+             OR (units IS NOT NULL AND units <> '')
+             OR (feedback IS NOT NULL AND feedback <> '')
           ORDER BY id DESC
         `);
         for (const mc of mcRows) {
@@ -2958,6 +3121,22 @@ function generateUniqueCustomerPassword() {
             const sVal = normalizeColVal(mc.setup);
             if (sVal) latestSetupByDev.set(dId, sVal);
           }
+          if (!latestTimerByDev.has(dId)) {
+            const tVal = normalizeColVal(mc.timer);
+            if (tVal) latestTimerByDev.set(dId, tVal);
+          }
+          if (!latestDeviceGroupsByDev.has(dId)) {
+            const gVal = normalizeColVal(mc.device_groups);
+            if (gVal) latestDeviceGroupsByDev.set(dId, gVal);
+          }
+          if (!latestUnitsByDev.has(dId)) {
+            const uVal = normalizeColVal(mc.units);
+            if (uVal) latestUnitsByDev.set(dId, uVal);
+          }
+          if (!latestFeedbackByDev.has(dId)) {
+            const fVal = normalizeColVal(mc.feedback);
+            if (fVal) latestFeedbackByDev.set(dId, fVal);
+          }
         }
       } catch {
         // ignore
@@ -2968,11 +3147,19 @@ function generateUniqueCustomerPassword() {
         const normMeter = normalizeColVal(r.meter) || latestMeterByDev.get(dId) || null;
         const normControl = normalizeColVal(r.control) || latestControlByDev.get(dId) || null;
         const normSetup = normalizeColVal(r.setup) || latestSetupByDev.get(dId) || null;
+        const normTimer = normalizeColVal(r.timer) || latestTimerByDev.get(dId) || null;
+        const normDeviceGroups = normalizeColVal(r.device_groups) || latestDeviceGroupsByDev.get(dId) || null;
+        const normUnits = normalizeColVal(r.units) || latestUnitsByDev.get(dId) || null;
+        const normFeedback = normalizeColVal(r.feedback) || latestFeedbackByDev.get(dId) || null;
         return {
           ...r,
           meter: normMeter,
           control: normControl,
-          setup: normSetup
+          setup: normSetup,
+          timer: normTimer,
+          device_groups: normDeviceGroups,
+          units: normUnits,
+          feedback: normFeedback
         };
       });
 
@@ -2983,7 +3170,7 @@ function generateUniqueCustomerPassword() {
   });
 
   // 8.1. Cập nhật cột note trong bảng telemetry_data theo device_id
-  router.put('/telemetry-data/:deviceId/note', async (req, res) => {
+  router.put('/telemetry-data/:deviceId/note', requireStaff, async (req, res) => {
     const { deviceId } = req.params;
     const { note } = req.body;
     try {
@@ -2998,10 +3185,10 @@ function generateUniqueCustomerPassword() {
     }
   });
 
-  // 8.1b. Cập nhật cột meter, control và setup trong bảng telemetry_data theo device_id
-  router.put('/telemetry-data/:deviceId/meter-control', async (req, res) => {
+  // 8.1b. Cập nhật cột meter, control, setup, timer và device_groups trong bảng telemetry_data theo device_id
+  router.put('/telemetry-data/:deviceId/meter-control', requireStaff, async (req, res) => {
     const { deviceId } = req.params;
-    const { meter, control, setup, device_ids } = req.body || {};
+    const { meter, control, setup, timer, device_groups, units, feedback, remove_channels, device_ids } = req.body || {};
     try {
       await ensureIotTables();
       const targetIds = Array.isArray(device_ids) && device_ids.length > 0
@@ -3047,7 +3234,36 @@ function generateUniqueCustomerPassword() {
         setClauses.push('setup = ?');
         values.push(normalizeInputVal(setup));
       }
+      if (timer !== undefined) {
+        setClauses.push('timer = ?');
+        values.push(normalizeInputVal(timer));
+      }
+      if (device_groups !== undefined) {
+        setClauses.push('device_groups = ?');
+        values.push(normalizeInputVal(device_groups));
+      }
+      if (units !== undefined) {
+        setClauses.push('units = ?');
+        values.push(normalizeInputVal(units));
+      }
+      if (feedback !== undefined) {
+        setClauses.push('feedback = ?');
+        values.push(normalizeInputVal(feedback));
+      }
       if (setClauses.length > 0) {
+        // Đảm bảo mỗi thiết bị đều đã có ít nhất 1 hàng khởi tạo trong telemetry_data trước khi UPDATE
+        for (const tid of targetIds) {
+          const [existingTele] = await pool.query(
+            'SELECT id FROM telemetry_data WHERE device_id = ? LIMIT 1',
+            [tid]
+          );
+          if (!existingTele || existingTele.length === 0) {
+            await pool.query(
+              'INSERT INTO telemetry_data (device_id, `show`, meter, control, setup, timer, device_groups, units, feedback, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())',
+              [tid, '{}', null, null, null, null, null, null, null]
+            );
+          }
+        }
         setClauses.push('recorded_at = recorded_at');
         const placeholders = targetIds.map(() => '?').join(',');
         await pool.query(
@@ -3055,13 +3271,99 @@ function generateUniqueCustomerPassword() {
           [...values, ...targetIds]
         );
       }
+      // Nếu có danh sách kênh cần xoá hẳn khỏi show (VD khi xoá Nhóm kèm toàn bộ thiết bị trong nhóm)
+      if (Array.isArray(remove_channels) && remove_channels.length > 0 && targetIds.length > 0) {
+        const removeSet = new Set(
+          remove_channels
+            .map((c) => String(c || '').trim().toLowerCase())
+            .filter((c) => /^m\d+$/i.test(c))
+        );
+        if (removeSet.size > 0) {
+          const stripKeys = (rawVal) => {
+            if (!rawVal) return rawVal;
+            try {
+              const obj = typeof rawVal === 'string' ? JSON.parse(rawVal) : { ...rawVal };
+              if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return rawVal;
+              let changed = false;
+              Object.keys(obj).forEach((k) => {
+                if (removeSet.has(k.toLowerCase())) {
+                  delete obj[k];
+                  changed = true;
+                }
+              });
+              if (obj.measurements && typeof obj.measurements === 'object') {
+                Object.keys(obj.measurements).forEach((k) => {
+                  if (removeSet.has(k.toLowerCase())) {
+                    delete obj.measurements[k];
+                    changed = true;
+                  }
+                });
+              }
+              return changed ? JSON.stringify(obj) : null;
+            } catch {
+              return null;
+            }
+          };
+          const placeholders = targetIds.map(() => '?').join(',');
+          const [teleRows] = await pool.query(
+            `SELECT id, \`show\` FROM telemetry_data WHERE device_id IN (${placeholders})`,
+            targetIds
+          );
+          for (const tr of teleRows || []) {
+            const nextShow = stripKeys(tr.show);
+            if (nextShow !== null) {
+              await pool.query(
+                'UPDATE telemetry_data SET `show` = ?, recorded_at = recorded_at WHERE id = ?',
+                [nextShow, tr.id]
+              );
+            }
+          }
+        }
+      }
       res.json({
         success: true,
-        message: 'Đã lưu cột meter / control / setup vào bảng telemetry_data thành công',
+        message: 'Đã lưu cột meter / control / setup / timer / device_groups / units / feedback vào bảng telemetry_data thành công',
         device_ids: targetIds,
         meter: meter !== undefined ? normalizeInputVal(meter) : undefined,
         control: control !== undefined ? normalizeInputVal(control) : undefined,
-        setup: setup !== undefined ? normalizeInputVal(setup) : undefined
+        setup: setup !== undefined ? normalizeInputVal(setup) : undefined,
+        timer: timer !== undefined ? normalizeInputVal(timer) : undefined,
+        device_groups: device_groups !== undefined ? normalizeInputVal(device_groups) : undefined,
+        units: units !== undefined ? normalizeInputVal(units) : undefined,
+        feedback: feedback !== undefined ? normalizeInputVal(feedback) : undefined
+      });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  // 8.1c. Đồng bộ khởi tạo hàng trống telemetry_data cho các thiết bị đã tồn tại trong bảng devices nhưng chưa có dữ liệu
+  router.post('/telemetry-data/init-missing', requireStaff, async (_req, res) => {
+    try {
+      await ensureIotTables();
+      const [missingDevs] = await pool.query(`
+        SELECT d.device_id
+        FROM devices d
+        LEFT JOIN telemetry_data t ON t.device_id = d.device_id
+        WHERE t.id IS NULL
+      `);
+      let created = 0;
+      for (const row of missingDevs) {
+        const devId = Number(row.device_id);
+        if (devId > 0) {
+          await pool.query(
+            'INSERT INTO telemetry_data (device_id, `show`, meter, control, setup, timer, recorded_at) VALUES (?, ?, ?, ?, ?, ?, NOW())',
+            [devId, '{}', null, null, null, null]
+          );
+          created++;
+        }
+      }
+      res.json({
+        success: true,
+        created,
+        message: created > 0
+          ? `Đã đồng bộ khởi tạo ${created} thiết bị chưa có kênh sang bảng vận hành`
+          : 'Tất cả thiết bị trong danh mục dự án đều đã có mặt trên bảng vận hành'
       });
     } catch (err) {
       res.status(500).json({ success: false, message: err.message });
@@ -3069,7 +3371,7 @@ function generateUniqueCustomerPassword() {
   });
 
   // 8.2. Xoá hàng dữ liệu trong bảng telemetry_data theo device_id
-  router.delete('/telemetry-data/:deviceId', async (req, res) => {
+  router.delete('/telemetry-data/:deviceId', requireStaff, async (req, res) => {
     const { deviceId } = req.params;
     try {
       await ensureIotTables();
@@ -3089,8 +3391,6 @@ function generateUniqueCustomerPassword() {
         id INT AUTO_INCREMENT PRIMARY KEY,
         device_code VARCHAR(100) NOT NULL,
         name VARCHAR(255) NOT NULL,
-        type VARCHAR(50) DEFAULT 'sensor',
-        unit VARCHAR(50) DEFAULT 'Cái',
         quantity INT NOT NULL DEFAULT 1,
         quantity_out INT DEFAULT 0,
         quantity_remain INT DEFAULT 0,
@@ -3103,8 +3403,11 @@ function generateUniqueCustomerPassword() {
     try {
       const [cols] = await pool.query('SHOW COLUMNS FROM storage');
       const colNames = cols.map((c) => c.Field);
-      if (!colNames.includes('type')) {
-        await pool.query("ALTER TABLE storage ADD COLUMN `type` VARCHAR(50) DEFAULT 'sensor'");
+      if (colNames.includes('type')) {
+        await pool.query('ALTER TABLE storage DROP COLUMN `type`');
+      }
+      if (colNames.includes('unit')) {
+        await pool.query('ALTER TABLE storage DROP COLUMN `unit`');
       }
       // Đổi tên cột từ dấu gạch nối sang dấu gạch dưới (chuẩn SQL)
       if (colNames.includes('time-in')) {
@@ -3141,8 +3444,8 @@ function generateUniqueCustomerPassword() {
     }
   }
 
-  // 1. Lấy danh sách vật tư kho
-  router.get('/storage', async (req, res) => {
+  // 1. Lấy danh sách vật tư kho (yêu cầu Nhân sự/Admin)
+  router.get('/storage', requireStaff, async (req, res) => {
     try {
       await ensureStorageTable();
       await pool.query(`
@@ -3167,7 +3470,7 @@ function generateUniqueCustomerPassword() {
   router.post('/storage', authenticateToken, async (req, res) => {
     try {
       await ensureStorageTable();
-      const { device_code, name, type, unit, quantity, time } = req.body;
+      const { device_code, name, quantity, time } = req.body;
       if (!device_code || !name) {
         return res.status(400).json({ success: false, message: 'Vui lòng nhập Mã thiết bị và Tên vật tư' });
       }
@@ -3187,13 +3490,11 @@ function generateUniqueCustomerPassword() {
       const parsedTimeOut = rawTimeOut ? new Date(rawTimeOut) : null;
 
       const [result] = await pool.query(`
-        INSERT INTO storage (device_code, name, type, unit, quantity, quantity_out, quantity_remain, time, time_in, time_out, status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO storage (device_code, name, quantity, quantity_out, quantity_remain, time, time_in, time_out, status)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       `, [
         devCode,
         name.trim(),
-        (type || 'sensor').trim(),
-        (unit || 'Cái').trim(),
         qty,
         qtyOut,
         qtyRemain,
@@ -3215,7 +3516,7 @@ function generateUniqueCustomerPassword() {
     try {
       await ensureStorageTable();
       const { id } = req.params;
-      const { device_code, name, type, unit, quantity } = req.body;
+      const { device_code, name, quantity } = req.body;
       const devCode = device_code.trim().toUpperCase();
       const [devCountRows] = await pool.query(
         'SELECT COUNT(*) AS cnt FROM devices WHERE UPPER(TRIM(device_code)) = ?',
@@ -3235,8 +3536,6 @@ function generateUniqueCustomerPassword() {
         UPDATE storage SET
           device_code = ?,
           name = ?,
-          type = ?,
-          unit = ?,
           quantity = ?,
           quantity_out = ?,
           quantity_remain = ?,
@@ -3247,8 +3546,6 @@ function generateUniqueCustomerPassword() {
       `, [
         devCode,
         name.trim(),
-        (type || 'sensor').trim(),
-        (unit || 'Cái').trim(),
         qty,
         qtyOut,
         qtyRemain,
@@ -3385,7 +3682,7 @@ function generateUniqueCustomerPassword() {
   // API ĐIỀU KHIỂN THIẾT BỊ TỪ APP MOBILE (Publish MQTT + Cập nhật telemetry_data)
   // Topic: 3ahome/telemetry/<device_code>/cmd/<channel> | Payload: number (0/1 hoặc 0..50)
   // =========================================================================
-  router.post('/device-control', async (req, res) => {
+  router.post('/device-control', authenticateToken, async (req, res) => {
     try {
       const { device_code, channel, value, mqtt_published } = req.body || {};
       const formattedDevCode = String(device_code || '').trim().toUpperCase().replace(/[^A-Z0-9_\-]/g, '');
@@ -3404,7 +3701,7 @@ function generateUniqueCustomerPassword() {
 
       // 1. Tra cứu thiết bị & Gateway quản lý thiết bị này trong bảng devices / gateways
       const [devRows] = await pool.query(
-        `SELECT d.device_id, g.gateway_sn
+        `SELECT d.device_id, g.gateway_sn, g.location_id
          FROM devices d
          LEFT JOIN gateways g ON d.gateway_id = g.gateway_id
          WHERE d.device_code = ?
@@ -3413,6 +3710,18 @@ function generateUniqueCustomerPassword() {
       );
 
       let devId = devRows.length > 0 ? devRows[0].device_id : null;
+      const targetLocationId =
+        devRows.length > 0 && devRows[0].location_id != null ? Number(devRows[0].location_id) : null;
+
+      // Bảo vệ đa khách hàng: tài khoản khách hàng chỉ được điều khiển thiết bị thuộc dự án của chính mình
+      if (req.user && req.user.role === 'customer') {
+        if (!devId || targetLocationId === null || targetLocationId !== Number(req.user.id)) {
+          return res.status(403).json({
+            success: false,
+            message: 'Bạn không có quyền điều khiển thiết bị thuộc dự án khác.'
+          });
+        }
+      }
       const gatewaySn =
         devRows.length > 0 && devRows[0].gateway_sn
           ? String(devRows[0].gateway_sn).trim().toUpperCase()
@@ -3453,23 +3762,26 @@ function generateUniqueCustomerPassword() {
           targetGwId = insDefaultGw.insertId;
         }
         const [insDev] = await pool.query(
-          'INSERT INTO devices (gateway_id, device_code, device_name, device_type, slave_address, floor) VALUES (?, ?, ?, ?, 1, ?)',
-          [targetGwId, formattedDevCode, `Thiết bị ${formattedDevCode}`, 'sensor', 'Khu vực chính']
+          'INSERT INTO devices (gateway_id, device_code, device_name, floor) VALUES (?, ?, ?, ?)',
+          [targetGwId, formattedDevCode, `Thiết bị ${formattedDevCode}`, 'Khu vực chính']
         );
         devId = insDev.insertId;
       }
 
       if (devId) {
         const [latestRows] = await pool.query(
-          'SELECT id, `show`, raw_data, meter, control, setup, recorded_at FROM telemetry_data WHERE device_id = ? ORDER BY id DESC LIMIT 20',
+          'SELECT id, `show`, meter, control, setup, timer, device_groups, units, feedback, recorded_at FROM telemetry_data WHERE device_id = ? ORDER BY id DESC LIMIT 20',
           [devId]
         );
 
         let showObj = {};
-        let rawObj = { device_code: formattedDevCode };
         let existingMeter = null;
         let existingControl = null;
         let existingSetup = null;
+        let existingTimer = null;
+        let existingDeviceGroups = null;
+        let existingUnits = null;
+        let existingFeedback = null;
 
         if (latestRows.length > 0) {
           for (const row of latestRows) {
@@ -3484,6 +3796,22 @@ function generateUniqueCustomerPassword() {
             if (!existingSetup && row.setup !== null && row.setup !== undefined) {
               const s = typeof row.setup === 'object' ? JSON.stringify(row.setup) : String(row.setup).trim();
               if (s && s !== '{}' && s !== '[]' && s !== 'null') existingSetup = s;
+            }
+            if (!existingTimer && row.timer !== null && row.timer !== undefined) {
+              const s = typeof row.timer === 'object' ? JSON.stringify(row.timer) : String(row.timer).trim();
+              if (s && s !== '{}' && s !== '[]' && s !== 'null') existingTimer = s;
+            }
+            if (!existingDeviceGroups && row.device_groups !== null && row.device_groups !== undefined) {
+              const s = typeof row.device_groups === 'object' ? JSON.stringify(row.device_groups) : String(row.device_groups).trim();
+              if (s && s !== '{}' && s !== '[]' && s !== 'null') existingDeviceGroups = s;
+            }
+            if (!existingUnits && row.units !== null && row.units !== undefined) {
+              const s = typeof row.units === 'object' ? JSON.stringify(row.units) : String(row.units).trim();
+              if (s && s !== '{}' && s !== '[]' && s !== 'null') existingUnits = s;
+            }
+            if (!existingFeedback && row.feedback !== null && row.feedback !== undefined) {
+              const s = typeof row.feedback === 'object' ? JSON.stringify(row.feedback) : String(row.feedback).trim();
+              if (s && s !== '{}' && s !== '[]' && s !== 'null') existingFeedback = s;
             }
             try {
               const parsedShow =
@@ -3502,36 +3830,21 @@ function generateUniqueCustomerPassword() {
               }
             } catch {}
           }
-          try {
-            if (latestRows[0].raw_data) {
-              rawObj =
-                typeof latestRows[0].raw_data === 'string'
-                  ? JSON.parse(latestRows[0].raw_data)
-                  : { ...latestRows[0].raw_data };
-            }
-          } catch {}
         }
 
         showObj[formattedChannel] = numericValue;
-        rawObj = {
-          ...rawObj,
-          device_code: formattedDevCode,
-          ...showObj,
-          [formattedChannel]: numericValue
-        };
 
         const showJsonStr = JSON.stringify(showObj);
-        const rawJsonStr = JSON.stringify(rawObj);
 
         if (latestRows.length > 0) {
           await pool.query(
-            'UPDATE telemetry_data SET `show` = ?, raw_data = ?, recorded_at = recorded_at WHERE id = ?',
-            [showJsonStr, rawJsonStr, latestRows[0].id]
+            'UPDATE telemetry_data SET `show` = ?, recorded_at = recorded_at WHERE id = ?',
+            [showJsonStr, latestRows[0].id]
           );
         } else {
           await pool.query(
-            'INSERT INTO telemetry_data (device_id, `show`, raw_data, meter, control, setup, recorded_at) VALUES (?, ?, ?, ?, ?, ?, NOW())',
-            [devId, showJsonStr, rawJsonStr, existingMeter, existingControl, existingSetup]
+            'INSERT INTO telemetry_data (device_id, `show`, meter, control, setup, timer, device_groups, units, feedback, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())',
+            [devId, showJsonStr, existingMeter, existingControl, existingSetup, existingTimer, existingDeviceGroups, existingUnits, existingFeedback]
           );
         }
 
@@ -3540,16 +3853,20 @@ function generateUniqueCustomerPassword() {
             type: 'TELEMETRY_DATA_SAVED',
             device_id: devId,
             device_code: formattedDevCode,
+            location_id: targetLocationId,
             topic: cmdTopic,
             is_control_command: true,
             control_channel: formattedChannel,
             control_value: numericValue,
             show: showObj,
-            raw_data: rawObj,
             measurements: showObj,
             meter: existingMeter,
             control: existingControl,
             setup: existingSetup,
+            timer: existingTimer,
+            device_groups: existingDeviceGroups,
+            units: existingUnits,
+            feedback: existingFeedback,
             recorded_at: latestRows.length > 0 && latestRows[0].recorded_at
               ? latestRows[0].recorded_at
               : new Date().toISOString()

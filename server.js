@@ -10,9 +10,15 @@ import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
+import jwt from 'jsonwebtoken';
 import { testDbConnection } from './src/config/db.js';
 import { createApiRouter } from './src/routes/api.js';
-import { handleIncomingMqttTelemetry as processMqttTelemetry } from './src/services/mqttIngestService.js';
+import {
+  authenticateMqttClient,
+  authorizeMqttSubscribe,
+  authorizeMqttPublish,
+  handleIncomingMqttTelemetry as processMqttTelemetry
+} from './src/services/mqttIngestService.js';
 
 import fs from 'fs';
 
@@ -197,24 +203,80 @@ app.use(
   })
 );
 
-// Tạo HTTP Server kết hợp WebSocket
+// Tạo HTTP Server kết hợp WebSocket (bắt buộc xác thực JWT & cô lập dữ liệu theo dự án khách hàng)
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/ws' });
+const WS_JWT_SECRET =
+  process.env.JWT_SECRET ||
+  (process.env.NODE_ENV === 'production' ? '' : '3ahome_smart_iot_secret_jwt_key_2026');
 
-// Hàm phát thông báo tới tất cả Web & Mobile clients đang kết nối
+if (process.env.NODE_ENV === 'production' && (!WS_JWT_SECRET || WS_JWT_SECRET.length < 16)) {
+  throw new Error('CRITICAL SECURITY: Biến môi trường JWT_SECRET bắt buộc phải được cấu hình (tối thiểu 16 ký tự) trên Production.');
+}
+
+function extractWsToken(req) {
+  try {
+    const parsedUrl = new URL(req.url || '/ws', 'http://localhost');
+    const queryToken = parsedUrl.searchParams.get('token');
+    if (queryToken && queryToken.trim()) return queryToken.trim();
+  } catch {
+    // ignore malformed URL
+  }
+  const authHeader = req.headers?.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    return authHeader.substring(7).trim();
+  }
+  const cookieHeader = req.headers?.cookie;
+  if (cookieHeader) {
+    for (const part of cookieHeader.split(';')) {
+      const [k, ...rest] = part.split('=');
+      if (k && k.trim() === 'token') {
+        return decodeURIComponent(rest.join('=').trim());
+      }
+    }
+  }
+  return null;
+}
+
+// Hàm phát thông báo tới Web & Desktop clients đã xác thực (cô lập tuyệt đối theo location_id đối với khách hàng)
 function broadcastWs(data) {
   const payload = JSON.stringify(data);
+  const eventLocationId =
+    data && data.location_id != null
+      ? Number(data.location_id)
+      : data && data.data && data.data.location_id != null
+      ? Number(data.data.location_id)
+      : null;
+
   wss.clients.forEach((client) => {
-    if (client.readyState === WebSocket.OPEN) {
-      client.send(payload);
+    if (client.readyState !== WebSocket.OPEN || !client.user) return;
+    if (client.user.role === 'customer') {
+      if (eventLocationId === null || Number(client.user.id) !== eventLocationId) {
+        return;
+      }
     }
+    client.send(payload);
   });
 }
 
-// Xử lý kết nối WebSocket
+// Xử lý kết nối WebSocket kèm xác thực JWT
 wss.on('connection', (ws, req) => {
   const clientIp = req.socket.remoteAddress;
-  console.log(`🔌 Thiết bị/Web mới kết nối WebSocket từ IP: ${clientIp}`);
+  const token = extractWsToken(req);
+  if (!token) {
+    ws.close(4001, 'Unauthorized: Yêu cầu đăng nhập để kết nối WebSocket');
+    return;
+  }
+
+  try {
+    const decoded = jwt.verify(token, WS_JWT_SECRET);
+    ws.user = decoded;
+  } catch {
+    ws.close(4001, 'Unauthorized: Token không hợp lệ hoặc đã hết hạn');
+    return;
+  }
+
+  console.log(`🔌 Thiết bị/Web đã xác thực (${ws.user.role || 'user'}) kết nối WebSocket từ IP: ${clientIp}`);
 
   ws.send(JSON.stringify({
     type: 'WELCOME',
@@ -322,6 +384,9 @@ function publishToExternalBroker(host, port, topic, payloadStr) {
   }
 }
 
+const ENABLE_EXTERNAL_MQTT_BRIDGE =
+  process.env.ENABLE_EXTERNAL_MQTT_BRIDGE === 'true' && Boolean(process.env.EXTERNAL_MQTT_HOST);
+
 let aedesBrokerRef = null;
 function publishMqttCommand(topic, payload, skipExternal = false) {
   const payloadStr = typeof payload === 'object' ? JSON.stringify(payload) : String(payload);
@@ -336,8 +401,8 @@ function publishMqttCommand(topic, payload, skipExternal = false) {
       () => {}
     );
   }
-  if (!skipExternal) {
-    const extHost = process.env.EXTERNAL_MQTT_HOST || 'broker.hivemq.com';
+  if (!skipExternal && ENABLE_EXTERNAL_MQTT_BRIDGE) {
+    const extHost = process.env.EXTERNAL_MQTT_HOST;
     const extPort = Number(process.env.EXTERNAL_MQTT_PORT) || 1883;
     publishToExternalBroker(extHost, extPort, topic, payloadStr);
   }
@@ -375,47 +440,40 @@ aedesBrokerRef = aedesBroker;
 const mqttServer = net.createServer(aedesBroker.handle.bind(aedesBroker));
 const MQTT_PORT = Number(process.env.MQTT_PORT) || 1883;
 const MQTTS_PORT = Number(process.env.MQTTS_PORT) || 8883;
-const MQTT_USER = process.env.MQTT_USER || '3ahome_gateway';
-const MQTT_PASSWORD = process.env.MQTT_PASSWORD || '3ahome@2026';
 const MQTT_REQUIRE_AUTH = process.env.MQTT_REQUIRE_AUTH !== 'false';
 
-// 1. Xác thực MQTT Client (Username & Password)
+// 1. Xác thực MQTT Client nghiêm ngặt (không cho phép nhánh bypass username === client.id)
 aedesBroker.authenticate = function (client, username, password, callback) {
-  if (!MQTT_REQUIRE_AUTH) {
-    return callback(null, true);
-  }
-  const passStr = password ? password.toString() : '';
-  const isMatch = (username === MQTT_USER && passStr === MQTT_PASSWORD) ||
-                  (username && passStr && username === client.id);
-
-  if (isMatch) {
-    console.log(`🔐 [MQTT Auth Success] Client [${client.id}] (User: ${username || 'n/a'}) kết nối thành công`);
-    callback(null, true);
-  } else {
-    console.warn(`⚠️ [MQTT Auth Blocked] Từ chối kết nối client [${client.id}] - Sai thông tin xác thực`);
-    const error = new Error('Auth error: Invalid username or password');
-    error.returnCode = 4;
-    callback(error, null);
-  }
+  authenticateMqttClient(client, username, password, (err, ok) => {
+    if (ok && !err) {
+      console.log(`🔐 [MQTT Auth Success] Client [${client ? client.id : 'unknown'}] (User: ${username || 'n/a'}) kết nối thành công`);
+      return callback(null, true);
+    }
+    console.warn(`⚠️ [MQTT Auth Blocked] Từ chối kết nối client [${client ? client.id : 'unknown'}] - Sai thông tin xác thực`);
+    return callback(err, null);
+  });
 };
 
 // 2. Phân quyền Subscribe Topic
 aedesBroker.authorizeSubscribe = function (client, sub, callback) {
-  if (!sub.topic.startsWith('$SYS/') && !sub.topic.startsWith('3ahome/') && !sub.topic.startsWith('gateway/')) {
-    console.warn(`⚠️ [MQTT Sub Blocked] Client [${client ? client.id : 'unknown'}] cố gắng sub topic lạ: ${sub.topic}`);
-    return callback(new Error('Topic subscription unauthorized'));
-  }
-  callback(null, sub);
+  authorizeMqttSubscribe(client, sub, (err, authorizedSub) => {
+    if (err) {
+      console.warn(`⚠️ [MQTT Sub Blocked] Client [${client ? client.id : 'unknown'}] cố gắng sub topic lạ: ${sub?.topic}`);
+      return callback(err);
+    }
+    return callback(null, authorizedSub);
+  });
 };
 
 // 3. Phân quyền Publish Topic
 aedesBroker.authorizePublish = function (client, packet, callback) {
-  if (!client) return callback(null);
-  if (!packet.topic.startsWith('3ahome/') && !packet.topic.startsWith('gateway/')) {
-    console.warn(`⚠️ [MQTT Pub Blocked] Client [${client.id}] cố gắng publish topic lạ: ${packet.topic}`);
-    return callback(new Error('Topic publish unauthorized'));
-  }
-  callback(null);
+  authorizeMqttPublish(client, packet, (err) => {
+    if (err) {
+      console.warn(`⚠️ [MQTT Pub Blocked] Client [${client ? client.id : 'unknown'}] cố gắng publish topic lạ: ${packet?.topic}`);
+      return callback(err);
+    }
+    return callback(null);
+  });
 };
 
 mqttServer.on('error', (err) => {
@@ -605,9 +663,13 @@ function startExternalMqttSubscriberBridge(host, port) {
   connectBridge();
 }
 
-const extBrokerHost = process.env.EXTERNAL_MQTT_HOST || 'broker.hivemq.com';
-const extBrokerPort = Number(process.env.EXTERNAL_MQTT_PORT) || 1883;
-startExternalMqttSubscriberBridge(extBrokerHost, extBrokerPort);
+if (ENABLE_EXTERNAL_MQTT_BRIDGE) {
+  const extBrokerHost = process.env.EXTERNAL_MQTT_HOST;
+  const extBrokerPort = Number(process.env.EXTERNAL_MQTT_PORT) || 1883;
+  startExternalMqttSubscriberBridge(extBrokerHost, extBrokerPort);
+} else {
+  console.log('🔒 [MQTT Security] Đã tắt bridge MQTT công cộng ngoài (dữ liệu IoT chỉ lưu chuyển trong hạ tầng nội bộ).');
+}
 
 // Khởi chạy server
 server.listen(PORT, async () => {
