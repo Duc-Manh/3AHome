@@ -38,6 +38,46 @@ app.set('trust proxy', 1);
 // Bảo mật: Ẩn thông tin nền tảng Express để tránh tin tặc dò quét phiên bản
 app.disable('x-powered-by');
 
+// Bảo mật: Chặn sớm các request dò quét lỗ hổng (bot quét .aspx/.php/.env, path traversal, ký tự điều khiển)
+// Tránh rác file log aaa-backend-error.log (ECHARSET / invalid Unicode trên Windows)
+const SCANNER_EXT_REGEX =
+  /\.(?:aspx?|ashx|asmx|axd|php\d?|phtml|jsp|jspx|cgi|pl|cfm|bak|old|orig|sql|env|ini|conf|config|yml|yaml|htpasswd|htaccess|ds_store)$/i;
+const SCANNER_PREFIX_REGEX =
+  /^\/(?:\.env|\.git|\.svn|\.hg|\.well-known\/.*(?:\.php|\.aspx)|wp-admin|wp-login|wp-content|wp-includes|xmlrpc\.php|phpmyadmin|pma|myadmin|adminer|cgi-bin|vendor\/phpunit|actuator|console|_ignition|boaform|hnap1|manager\/html|solr\/admin)(?:\/|$)/i;
+
+app.use((req, res, next) => {
+  const rawUrl = typeof req.url === 'string' ? req.url : '/';
+  const rawPath = rawUrl.split('?')[0];
+
+  let decodedPath = rawPath;
+  try {
+    decodedPath = decodeURIComponent(rawPath);
+  } catch {
+    return res.status(400).end();
+  }
+
+  // Chặn ký tự điều khiển ASCII (bao gồm null byte), backslash, dấu nháy/ngoặc nhọn, và path traversal (..)
+  if (
+    /[\x00-\x1f\x7f\\<>|"*]/.test(decodedPath) ||
+    /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(decodedPath)
+  ) {
+    return res.status(400).end();
+  }
+
+  const isApiOrWs = decodedPath.startsWith('/api') || decodedPath.startsWith('/ws');
+  if (!isApiOrWs) {
+    // Chặn dấu ':' trên đường dẫn tĩnh (ngăn lỗi Windows fs.stat / NEMESIIS-RCE) và các đường dẫn dò quét phổ biến
+    if (decodedPath.includes(':')) {
+      return res.status(400).end();
+    }
+    if (SCANNER_EXT_REGEX.test(decodedPath) || SCANNER_PREFIX_REGEX.test(decodedPath)) {
+      return res.status(404).end();
+    }
+  }
+
+  return next();
+});
+
 // Bảo mật: Tự động chuyển hướng toàn bộ HTTP sang HTTPS chuẩn 301
 // Tuân thủ RFC 6797: Tuyệt đối không gửi header Strict-Transport-Security trên kết nối HTTP không bảo mật
 app.use((req, res, next) => {
@@ -431,6 +471,24 @@ app.get('*', (req, res, next) => {
       });
     }
   });
+});
+
+// Bộ xử lý lỗi tập trung: chặn in stack trace rác từ request lỗi định dạng / ECHARSET vào error.log
+app.use((err, req, res, _next) => {
+  if (!err) return res.status(500).end();
+  if (
+    err.code === 'ECHARSET' ||
+    err instanceof URIError ||
+    err.status === 400 ||
+    err.statusCode === 400
+  ) {
+    return res.status(400).end();
+  }
+  if (err.message && err.message.includes('CORS')) {
+    return res.status(403).json({ success: false, message: err.message });
+  }
+  console.error(`[HTTP Error] ${req.method} ${req.url}: ${err.message || err}`);
+  return res.status(err.status || 500).json({ success: false, message: 'Lỗi xử lý yêu cầu hệ thống.' });
 });
 
 // Khởi tạo MQTT Broker nội bộ (Port 1883) phục vụ Gateway 3ONEDATA & MQTTX
