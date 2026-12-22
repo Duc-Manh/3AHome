@@ -699,6 +699,9 @@ function createStatefulMysqlMock() {
         setup: params[4] ?? null,
         timer: params[5] ?? null,
         device_groups: params[6] ?? null,
+        units: params[7] ?? null,
+        feedback: params[8] ?? null,
+        alarm: params[9] ?? null,
         note: null,
         recorded_at: nowStr()
       });
@@ -722,11 +725,19 @@ function createStatefulMysqlMock() {
       const setControl = upper.includes('CONTROL = ?');
       const setSetup = upper.includes('SETUP = ?');
       const setTimer = upper.includes('TIMER = ?');
+      const setDeviceGroups = upper.includes('DEVICE_GROUPS = ?');
+      const setUnits = upper.includes('UNITS = ?');
+      const setFeedback = upper.includes('FEEDBACK = ?');
+      const setAlarm = upper.includes('ALARM = ?');
       let pIdx = 0;
       const newMeter = setMeter ? params[pIdx++] : undefined;
       const newControl = setControl ? params[pIdx++] : undefined;
       const newSetup = setSetup ? params[pIdx++] : undefined;
       const newTimer = setTimer ? params[pIdx++] : undefined;
+      const newDeviceGroups = setDeviceGroups ? params[pIdx++] : undefined;
+      const newUnits = setUnits ? params[pIdx++] : undefined;
+      const newFeedback = setFeedback ? params[pIdx++] : undefined;
+      const newAlarm = setAlarm ? params[pIdx++] : undefined;
       const devIdSet = new Set(params.slice(pIdx).map((n) => Number(n)));
       let count = 0;
       for (const row of state.telemetry_data) {
@@ -735,6 +746,10 @@ function createStatefulMysqlMock() {
           if (setControl) row.control = newControl;
           if (setSetup) row.setup = newSetup;
           if (setTimer) row.timer = newTimer;
+          if (setDeviceGroups) row.device_groups = newDeviceGroups;
+          if (setUnits) row.units = newUnits;
+          if (setFeedback) row.feedback = newFeedback;
+          if (setAlarm) row.alarm = newAlarm;
           count++;
         }
       }

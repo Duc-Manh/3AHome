@@ -682,7 +682,7 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
         const placeholders = gatewayIds.map(() => '?').join(',');
         const [devs] = await pool.query(
           `SELECT d.device_id, d.device_code, d.device_name, d.floor,
-                  t.\`show\`, t.meter, t.control, t.setup, t.timer, t.device_groups, t.units, t.feedback, t.recorded_at
+                  t.\`show\`, t.meter, t.control, t.setup, t.timer, t.device_groups, t.units, t.feedback, t.alarm, t.recorded_at
            FROM devices d
            LEFT JOIN telemetry_data t
              ON t.id = (
@@ -2178,6 +2178,7 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
           device_groups TEXT DEFAULT NULL,
           units TEXT DEFAULT NULL,
           feedback TEXT DEFAULT NULL,
+          alarm TEXT DEFAULT NULL,
           recorded_at DATETIME DEFAULT CURRENT_TIMESTAMP,
           INDEX idx_telemetry_dev_time (device_id, recorded_at),
           INDEX idx_telemetry_time (recorded_at),
@@ -2205,7 +2206,8 @@ export function createApiRouter(broadcastWs, publishMqttCommand) {
           { name: 'timer', def: 'timer TEXT DEFAULT NULL' },
           { name: 'device_groups', def: 'device_groups TEXT DEFAULT NULL' },
           { name: 'units', def: 'units TEXT DEFAULT NULL' },
-          { name: 'feedback', def: 'feedback TEXT DEFAULT NULL' }
+          { name: 'feedback', def: 'feedback TEXT DEFAULT NULL' },
+          { name: 'alarm', def: 'alarm TEXT DEFAULT NULL' }
         ];
         for (const col of dataColsToAdd) {
           if (!tdColNames.includes(col.name)) {
@@ -2854,10 +2856,11 @@ function generateUniqueCustomerPassword() {
       let existingDeviceGroups = null;
       let existingUnits = null;
       let existingFeedback = null;
+      let existingAlarm = null;
       const mergedHistoricalShow = {};
       try {
         const [prevRows] = await pool.query(
-          'SELECT `show`, meter, control, setup, timer, device_groups, units, feedback FROM telemetry_data WHERE device_id = ? ORDER BY id DESC LIMIT 20',
+          'SELECT `show`, meter, control, setup, timer, device_groups, units, feedback, alarm FROM telemetry_data WHERE device_id = ? ORDER BY id DESC LIMIT 20',
           [targetDeviceId]
         );
         for (const pr of prevRows) {
@@ -2868,6 +2871,7 @@ function generateUniqueCustomerPassword() {
           if (!existingDeviceGroups) existingDeviceGroups = normalizeDbMeterControl(pr.device_groups);
           if (!existingUnits) existingUnits = normalizeDbMeterControl(pr.units);
           if (!existingFeedback) existingFeedback = normalizeDbMeterControl(pr.feedback);
+          if (!existingAlarm) existingAlarm = normalizeDbMeterControl(pr.alarm);
           try {
             const rowShow =
               pr.show && typeof pr.show === 'string'
@@ -2936,8 +2940,8 @@ function generateUniqueCustomerPassword() {
       const showJsonStr = JSON.stringify(showObj);
 
       const [insRes] = await pool.query(`
-        INSERT INTO telemetry_data (device_id, \`show\`, meter, control, setup, timer, device_groups, units, feedback, recorded_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
+        INSERT INTO telemetry_data (device_id, \`show\`, meter, control, setup, timer, device_groups, units, feedback, alarm, recorded_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
       `, [
         targetDeviceId,
         showJsonStr,
@@ -2947,7 +2951,8 @@ function generateUniqueCustomerPassword() {
         existingTimer,
         existingDeviceGroups,
         existingUnits,
-        existingFeedback
+        existingFeedback,
+        existingAlarm
       ]);
 
       const nowIso = new Date().toISOString();
@@ -2980,11 +2985,12 @@ function generateUniqueCustomerPassword() {
           device_groups: existingDeviceGroups,
           units: existingUnits,
           feedback: existingFeedback,
+          alarm: existingAlarm,
           recorded_at: nowIso
         });
       }
 
-      res.json({ success: true, message: 'Đã lưu số liệu đo đạc vào bảng telemetry_data thành công', device_id: targetDeviceId, show: showObj, meter: existingMeter, control: existingControl, setup: existingSetup, timer: existingTimer, device_groups: existingDeviceGroups, units: existingUnits, feedback: existingFeedback });
+      res.json({ success: true, message: 'Đã lưu số liệu đo đạc vào bảng telemetry_data thành công', device_id: targetDeviceId, show: showObj, meter: existingMeter, control: existingControl, setup: existingSetup, timer: existingTimer, device_groups: existingDeviceGroups, units: existingUnits, feedback: existingFeedback, alarm: existingAlarm });
     } catch (err) {
       res.status(500).json({ success: false, message: err.message });
     }
@@ -3020,6 +3026,7 @@ function generateUniqueCustomerPassword() {
           t.device_groups,
           t.units,
           t.feedback,
+          t.alarm,
           DATE_FORMAT(t.recorded_at, '%Y-%m-%d %H:%i:%s') AS recorded_at,
           DATE_FORMAT(t.recorded_at, '%H:%i %d/%m') AS time_label
         FROM telemetry_data t
@@ -3094,9 +3101,10 @@ function generateUniqueCustomerPassword() {
       const latestDeviceGroupsByDev = new Map();
       const latestUnitsByDev = new Map();
       const latestFeedbackByDev = new Map();
+      const latestAlarmByDev = new Map();
       try {
         const [mcRows] = await pool.query(`
-          SELECT device_id, meter, control, setup, timer, device_groups, units, feedback
+          SELECT device_id, meter, control, setup, timer, device_groups, units, feedback, alarm
           FROM telemetry_data
           WHERE (meter IS NOT NULL AND meter <> '')
              OR (control IS NOT NULL AND control <> '')
@@ -3105,6 +3113,7 @@ function generateUniqueCustomerPassword() {
              OR (device_groups IS NOT NULL AND device_groups <> '')
              OR (units IS NOT NULL AND units <> '')
              OR (feedback IS NOT NULL AND feedback <> '')
+             OR (alarm IS NOT NULL AND alarm <> '')
           ORDER BY id DESC
         `);
         for (const mc of mcRows) {
@@ -3137,6 +3146,10 @@ function generateUniqueCustomerPassword() {
             const fVal = normalizeColVal(mc.feedback);
             if (fVal) latestFeedbackByDev.set(dId, fVal);
           }
+          if (!latestAlarmByDev.has(dId)) {
+            const aVal = normalizeColVal(mc.alarm);
+            if (aVal) latestAlarmByDev.set(dId, aVal);
+          }
         }
       } catch {
         // ignore
@@ -3151,6 +3164,7 @@ function generateUniqueCustomerPassword() {
         const normDeviceGroups = normalizeColVal(r.device_groups) || latestDeviceGroupsByDev.get(dId) || null;
         const normUnits = normalizeColVal(r.units) || latestUnitsByDev.get(dId) || null;
         const normFeedback = normalizeColVal(r.feedback) || latestFeedbackByDev.get(dId) || null;
+        const normAlarm = normalizeColVal(r.alarm) || latestAlarmByDev.get(dId) || null;
         return {
           ...r,
           meter: normMeter,
@@ -3159,7 +3173,8 @@ function generateUniqueCustomerPassword() {
           timer: normTimer,
           device_groups: normDeviceGroups,
           units: normUnits,
-          feedback: normFeedback
+          feedback: normFeedback,
+          alarm: normAlarm
         };
       });
 
@@ -3185,10 +3200,10 @@ function generateUniqueCustomerPassword() {
     }
   });
 
-  // 8.1b. Cập nhật cột meter, control, setup, timer và device_groups trong bảng telemetry_data theo device_id
+  // 8.1b. Cập nhật cột meter, control, setup, timer, alarm và device_groups trong bảng telemetry_data theo device_id
   router.put('/telemetry-data/:deviceId/meter-control', requireStaff, async (req, res) => {
     const { deviceId } = req.params;
-    const { meter, control, setup, timer, device_groups, units, feedback, remove_channels, device_ids } = req.body || {};
+    const { meter, control, setup, timer, alarm, device_groups, units, feedback, remove_channels, device_ids } = req.body || {};
     try {
       await ensureIotTables();
       const targetIds = Array.isArray(device_ids) && device_ids.length > 0
@@ -3250,6 +3265,10 @@ function generateUniqueCustomerPassword() {
         setClauses.push('feedback = ?');
         values.push(normalizeInputVal(feedback));
       }
+      if (alarm !== undefined) {
+        setClauses.push('alarm = ?');
+        values.push(normalizeInputVal(alarm));
+      }
       if (setClauses.length > 0) {
         // Đảm bảo mỗi thiết bị đều đã có ít nhất 1 hàng khởi tạo trong telemetry_data trước khi UPDATE
         for (const tid of targetIds) {
@@ -3259,8 +3278,8 @@ function generateUniqueCustomerPassword() {
           );
           if (!existingTele || existingTele.length === 0) {
             await pool.query(
-              'INSERT INTO telemetry_data (device_id, `show`, meter, control, setup, timer, device_groups, units, feedback, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())',
-              [tid, '{}', null, null, null, null, null, null, null]
+              'INSERT INTO telemetry_data (device_id, `show`, meter, control, setup, timer, device_groups, units, feedback, alarm, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())',
+              [tid, '{}', null, null, null, null, null, null, null, null]
             );
           }
         }
@@ -3322,12 +3341,13 @@ function generateUniqueCustomerPassword() {
       }
       res.json({
         success: true,
-        message: 'Đã lưu cột meter / control / setup / timer / device_groups / units / feedback vào bảng telemetry_data thành công',
+        message: 'Đã lưu cột meter / control / setup / timer / alarm / device_groups / units / feedback vào bảng telemetry_data thành công',
         device_ids: targetIds,
         meter: meter !== undefined ? normalizeInputVal(meter) : undefined,
         control: control !== undefined ? normalizeInputVal(control) : undefined,
         setup: setup !== undefined ? normalizeInputVal(setup) : undefined,
         timer: timer !== undefined ? normalizeInputVal(timer) : undefined,
+        alarm: alarm !== undefined ? normalizeInputVal(alarm) : undefined,
         device_groups: device_groups !== undefined ? normalizeInputVal(device_groups) : undefined,
         units: units !== undefined ? normalizeInputVal(units) : undefined,
         feedback: feedback !== undefined ? normalizeInputVal(feedback) : undefined
@@ -3770,7 +3790,7 @@ function generateUniqueCustomerPassword() {
 
       if (devId) {
         const [latestRows] = await pool.query(
-          'SELECT id, `show`, meter, control, setup, timer, device_groups, units, feedback, recorded_at FROM telemetry_data WHERE device_id = ? ORDER BY id DESC LIMIT 20',
+          'SELECT id, `show`, meter, control, setup, timer, device_groups, units, feedback, alarm, recorded_at FROM telemetry_data WHERE device_id = ? ORDER BY id DESC LIMIT 20',
           [devId]
         );
 
@@ -3782,6 +3802,7 @@ function generateUniqueCustomerPassword() {
         let existingDeviceGroups = null;
         let existingUnits = null;
         let existingFeedback = null;
+        let existingAlarm = null;
 
         if (latestRows.length > 0) {
           for (const row of latestRows) {
@@ -3813,6 +3834,10 @@ function generateUniqueCustomerPassword() {
               const s = typeof row.feedback === 'object' ? JSON.stringify(row.feedback) : String(row.feedback).trim();
               if (s && s !== '{}' && s !== '[]' && s !== 'null') existingFeedback = s;
             }
+            if (!existingAlarm && row.alarm !== null && row.alarm !== undefined) {
+              const s = typeof row.alarm === 'object' ? JSON.stringify(row.alarm) : String(row.alarm).trim();
+              if (s && s !== '{}' && s !== '[]' && s !== 'null') existingAlarm = s;
+            }
             try {
               const parsedShow =
                 row.show && typeof row.show === 'string'
@@ -3843,8 +3868,8 @@ function generateUniqueCustomerPassword() {
           );
         } else {
           await pool.query(
-            'INSERT INTO telemetry_data (device_id, `show`, meter, control, setup, timer, device_groups, units, feedback, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())',
-            [devId, showJsonStr, existingMeter, existingControl, existingSetup, existingTimer, existingDeviceGroups, existingUnits, existingFeedback]
+            'INSERT INTO telemetry_data (device_id, `show`, meter, control, setup, timer, device_groups, units, feedback, alarm, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())',
+            [devId, showJsonStr, existingMeter, existingControl, existingSetup, existingTimer, existingDeviceGroups, existingUnits, existingFeedback, existingAlarm]
           );
         }
 
@@ -3867,6 +3892,7 @@ function generateUniqueCustomerPassword() {
             device_groups: existingDeviceGroups,
             units: existingUnits,
             feedback: existingFeedback,
+            alarm: existingAlarm,
             recorded_at: latestRows.length > 0 && latestRows[0].recorded_at
               ? latestRows[0].recorded_at
               : new Date().toISOString()
