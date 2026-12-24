@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { pool as defaultPool } from '../config/db.js';
+import { isSandboxDevice } from './labSandboxRegistry.js';
 
 function safeTimingEqual(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
@@ -132,25 +133,30 @@ export async function handleIncomingMqttTelemetry(
       parts.length >= 3 &&
       parts[0].toLowerCase() === '3ahome' &&
       parts[1].toLowerCase() === 'telemetry';
+    const isLabPrefix =
+      parts.length >= 3 &&
+      parts[0].toLowerCase() === '3ahome' &&
+      parts[1].toLowerCase() === 'lab';
     const isGwPrefix =
       parts.length >= 3 &&
       parts[0].toLowerCase() === '3ahome' &&
       parts[1].toLowerCase() === 'gw';
 
-    const cmdIdx = isTelemetryPrefix
-      ? parts.findIndex((p, idx) => idx >= 3 && p.toLowerCase() === 'cmd')
-      : isGwPrefix && parts.length >= 4 && parts[3].toLowerCase() === 'cmd'
-      ? 3
-      : -1;
+    const cmdIdx =
+      isTelemetryPrefix || isLabPrefix
+        ? parts.findIndex((p, idx) => idx >= 3 && p.toLowerCase() === 'cmd')
+        : isGwPrefix && parts.length >= 4 && parts[3].toLowerCase() === 'cmd'
+          ? 3
+          : -1;
     const isCmdTopic = cmdIdx !== -1;
     const cmdChannel =
-      isCmdTopic && isTelemetryPrefix && parts.length > cmdIdx + 1
+      isCmdTopic && (isTelemetryPrefix || isLabPrefix) && parts.length > cmdIdx + 1
         ? String(parts[cmdIdx + 1]).toLowerCase()
         : null;
 
     let topicGwSn = null;
     let topicDevCode = null;
-    if (isTelemetryPrefix) {
+    if (isTelemetryPrefix || isLabPrefix) {
       if (isCmdTopic) {
         if (cmdIdx === 3) {
           topicDevCode = parts[2];
@@ -206,6 +212,81 @@ export async function handleIncomingMqttTelemetry(
       .replace(/[^A-Z0-9_\-]/g, '');
     if (!formattedDevCode || formattedDevCode.length < 2 || formattedDevCode.length > 50) {
       return null;
+    }
+
+    // Chế độ Sandbox Lab (DashLab / EmployLab): phát thẳng realtime qua WebSocket cho Staff/Admin,
+    // tuyệt đối không ghi vào bảng devices / gateways / telemetry_data / storage
+    if (isLabPrefix || isSandboxDevice(formattedDevCode)) {
+      const ignoredMetaKeys = new Set([
+        'device_code',
+        'devicecode',
+        'device_id',
+        'deviceid',
+        'gateway_sn',
+        'gatewaysn',
+        'gw_sn',
+        'gateway',
+        'timestamp',
+        'time',
+        'floor',
+        'status'
+      ]);
+      const sandboxShow = {};
+      if (isCmdTopic && cmdChannel && (typeof data === 'number' || typeof data === 'boolean')) {
+        sandboxShow[cmdChannel] = typeof data === 'boolean' ? (data ? 1 : 0) : data;
+      } else if (typeof data === 'object' && data !== null && !Array.isArray(data)) {
+        const sources = [
+          data.values && typeof data.values === 'object' ? data.values : null,
+          data.measurements && typeof data.measurements === 'object' ? data.measurements : null,
+          data.data && typeof data.data === 'object' ? data.data : null,
+          data
+        ];
+        sources.forEach((src) => {
+          if (!src) return;
+          Object.entries(src).forEach(([k, v]) => {
+            const lk = String(k || '').trim().toLowerCase();
+            if (
+              lk &&
+              !ignoredMetaKeys.has(lk) &&
+              v !== null &&
+              v !== undefined &&
+              typeof v !== 'object'
+            ) {
+              sandboxShow[lk] = v;
+            }
+          });
+        });
+      }
+      const now = new Date();
+      const pad2 = (n) => String(n).padStart(2, '0');
+      const recordedAt = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())} ${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}`;
+
+      broadcastWs({
+        type: 'LAB_SANDBOX_TELEMETRY',
+        device_code: formattedDevCode,
+        topic: String(topic || ''),
+        source: sourceLabel,
+        is_control_command: isCmdTopic,
+        control_channel: cmdChannel,
+        control_value:
+          isCmdTopic && cmdChannel && sandboxShow[cmdChannel] !== undefined
+            ? sandboxShow[cmdChannel]
+            : undefined,
+        show: sandboxShow,
+        recorded_at: recordedAt
+      });
+
+      if (!silent) {
+        console.log(
+          `🧪 [Lab Sandbox] Nhận MQTT [${formattedDevCode}] (${topic}) -> WS realtime (không ghi DB)`
+        );
+      }
+      return {
+        sandbox: true,
+        device_code: formattedDevCode,
+        show: sandboxShow,
+        recorded_at: recordedAt
+      };
     }
 
     const [devRows] = await dbPool.query(
@@ -297,6 +378,7 @@ export async function handleIncomingMqttTelemetry(
     let existingUnits = null;
     let existingFeedback = null;
     let existingAlarm = null;
+    let existingIcon = null;
     let latestRowId = null;
     let prevRowCount = 0;
     const normalizeMeterControl = (val) => {
@@ -353,7 +435,7 @@ export async function handleIncomingMqttTelemetry(
     const mergedHistoricalShow = {};
     try {
       const [prevRows] = await dbPool.query(
-        'SELECT id, `show`, meter, control, setup, timer, device_groups, units, feedback, alarm FROM telemetry_data WHERE device_id = ? ORDER BY id DESC LIMIT 20',
+        'SELECT id, `show`, meter, control, setup, timer, device_groups, units, feedback, alarm, icon FROM telemetry_data WHERE device_id = ? ORDER BY id DESC LIMIT 20',
         [devId]
       );
       if (prevRows.length > 0) {
@@ -368,6 +450,7 @@ export async function handleIncomingMqttTelemetry(
           if (!existingUnits) existingUnits = normalizeMeterControl(pr.units);
           if (!existingFeedback) existingFeedback = normalizeMeterControl(pr.feedback);
           if (!existingAlarm) existingAlarm = normalizeMeterControl(pr.alarm);
+          if (!existingIcon) existingIcon = normalizeMeterControl(pr.icon);
           try {
             const rowShow =
               pr.show && typeof pr.show === 'string'
@@ -473,10 +556,10 @@ export async function handleIncomingMqttTelemetry(
     } else {
       const [insRes] = await dbPool.query(
         `
-        INSERT INTO telemetry_data (device_id, \`show\`, meter, control, setup, timer, device_groups, units, feedback, alarm, recorded_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
+        INSERT INTO telemetry_data (device_id, \`show\`, meter, control, setup, timer, device_groups, units, feedback, alarm, icon, recorded_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
       `,
-        [devId, showJsonStr, existingMeter, existingControl, existingSetup, existingTimer, existingDeviceGroups, existingUnits, existingFeedback, existingAlarm]
+        [devId, showJsonStr, existingMeter, existingControl, existingSetup, existingTimer, existingDeviceGroups, existingUnits, existingFeedback, existingAlarm, existingIcon]
       );
       recordId = insRes.insertId;
     }
@@ -520,6 +603,7 @@ export async function handleIncomingMqttTelemetry(
       units: existingUnits,
       feedback: existingFeedback,
       alarm: existingAlarm,
+      icon: existingIcon,
       recorded_at: new Date().toISOString()
     };
     broadcastWs(wsPayload);

@@ -702,6 +702,7 @@ function createStatefulMysqlMock() {
         units: params[7] ?? null,
         feedback: params[8] ?? null,
         alarm: params[9] ?? null,
+        icon: params[10] ?? null,
         note: null,
         recorded_at: nowStr()
       });
@@ -729,6 +730,7 @@ function createStatefulMysqlMock() {
       const setUnits = upper.includes('UNITS = ?');
       const setFeedback = upper.includes('FEEDBACK = ?');
       const setAlarm = upper.includes('ALARM = ?');
+      const setIcon = upper.includes('ICON = ?');
       let pIdx = 0;
       const newMeter = setMeter ? params[pIdx++] : undefined;
       const newControl = setControl ? params[pIdx++] : undefined;
@@ -738,6 +740,7 @@ function createStatefulMysqlMock() {
       const newUnits = setUnits ? params[pIdx++] : undefined;
       const newFeedback = setFeedback ? params[pIdx++] : undefined;
       const newAlarm = setAlarm ? params[pIdx++] : undefined;
+      const newIcon = setIcon ? params[pIdx++] : undefined;
       const devIdSet = new Set(params.slice(pIdx).map((n) => Number(n)));
       let count = 0;
       for (const row of state.telemetry_data) {
@@ -750,6 +753,7 @@ function createStatefulMysqlMock() {
           if (setUnits) row.units = newUnits;
           if (setFeedback) row.feedback = newFeedback;
           if (setAlarm) row.alarm = newAlarm;
+          if (setIcon) row.icon = newIcon;
           count++;
         }
       }

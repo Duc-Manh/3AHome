@@ -191,6 +191,7 @@ CREATE TABLE IF NOT EXISTS `telemetry_data` (
   `units` TEXT DEFAULT NULL,
   `feedback` TEXT DEFAULT NULL,
   `alarm` TEXT DEFAULT NULL,
+  `icon` TEXT DEFAULT NULL,
   `recorded_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_telemetry_dev_time` (`device_id`, `recorded_at`),
   INDEX `idx_telemetry_time` (`recorded_at`),
