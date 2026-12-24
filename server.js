@@ -225,10 +225,106 @@ const deviceUploadsPath = path.join(uploadsPath, 'device');
 if (!fs.existsSync(deviceUploadsPath)) {
   fs.mkdirSync(deviceUploadsPath, { recursive: true });
 }
+const appUploadsPath = path.join(uploadsPath, 'app');
+if (!fs.existsSync(appUploadsPath)) {
+  fs.mkdirSync(appUploadsPath, { recursive: true });
+}
 app.use('/uploads', express.static(uploadsPath));
 app.use('/upload', express.static(uploadsPath));
 app.use('/AAA_Backend/uploads', express.static(uploadsPath));
 app.use('/AAA_Backend/upload', express.static(uploadsPath));
+
+function parseApkVersionTuple(fileName) {
+  const match = String(fileName || '').match(/v?(\d+)\.(\d+)\.(\d+)/i);
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function compareApkCandidates(a, b) {
+  if (a.versionTuple && b.versionTuple) {
+    for (let i = 0; i < 3; i += 1) {
+      if (a.versionTuple[i] !== b.versionTuple[i]) {
+        return b.versionTuple[i] - a.versionTuple[i];
+      }
+    }
+  } else if (a.versionTuple && !b.versionTuple) {
+    return -1;
+  } else if (!a.versionTuple && b.versionTuple) {
+    return 1;
+  }
+  return b.mtimeMs - a.mtimeMs;
+}
+
+function resolveLatestAndroidApk() {
+  const searchDirs = [
+    appUploadsPath,
+    path.resolve(__dirname, '../AAA_Android')
+  ];
+  const candidates = [];
+
+  for (const dir of searchDirs) {
+    try {
+      if (!fs.existsSync(dir)) continue;
+      const entries = fs.readdirSync(dir);
+      for (const name of entries) {
+        if (!name.toLowerCase().endsWith('.apk')) continue;
+        const fullPath = path.join(dir, name);
+        const stat = fs.statSync(fullPath);
+        if (!stat.isFile()) continue;
+        const versionTuple = parseApkVersionTuple(name);
+        candidates.push({
+          fileName: name,
+          fullPath,
+          sizeBytes: stat.size,
+          mtimeMs: stat.mtimeMs,
+          versionTuple,
+          version: versionTuple ? `v${versionTuple.join('.')}` : null
+        });
+      }
+    } catch {
+      // ignore inaccessible directory
+    }
+  }
+
+  if (candidates.length === 0) return null;
+  candidates.sort(compareApkCandidates);
+  return candidates[0];
+}
+
+// Thông tin phiên bản Android APK mới nhất
+app.get('/api/app/android-latest', (_req, res) => {
+  const latest = resolveLatestAndroidApk();
+  if (!latest) {
+    return res.json({
+      available: false,
+      fileName: 'Smart_IOT_3AHOME_v1.1.0.apk',
+      version: 'v1.1.0',
+      sizeBytes: 0,
+      downloadUrl: '/download/android'
+    });
+  }
+  return res.json({
+    available: true,
+    fileName: latest.fileName,
+    version: latest.version || 'v1.1.0',
+    sizeBytes: latest.sizeBytes,
+    downloadUrl: '/download/android'
+  });
+});
+
+// Link tải cố định bản Android APK mới nhất (quét QR / bấm tải luôn tự lấy bản mới nhất)
+app.get('/download/android', (_req, res) => {
+  const latest = resolveLatestAndroidApk();
+  if (!latest) {
+    return res.status(404).json({
+      success: false,
+      message: 'Chưa tìm thấy tệp cài đặt Android (.apk) trong thư mục uploads/app trên máy chủ.'
+    });
+  }
+  res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+  res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+  return res.download(latest.fullPath, latest.fileName);
+});
 
 // Phục vụ giao diện tĩnh từ bản build AAA_Web/dist nếu có (không lưu cache index.html để luôn nhận code mới)
 app.use(
