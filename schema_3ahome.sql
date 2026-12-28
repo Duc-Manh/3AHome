@@ -211,3 +211,33 @@ CREATE TABLE IF NOT EXISTS `storage` (
   `time_out` DATETIME NULL,
   `status` VARCHAR(50) DEFAULT '1'
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 16. Bảng licenses: Quản lý cấp phát & phê duyệt Offline License (ký số Ed25519) cho các dự án local (AAA_Bia5h, BMS...)
+CREATE TABLE IF NOT EXISTS `licenses` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `license_code` VARCHAR(80) NOT NULL UNIQUE,
+  `project_code` VARCHAR(80) NOT NULL,
+  `project_name` VARCHAR(255) NOT NULL,
+  `customer_name` VARCHAR(255) DEFAULT '',
+  `customer_phone` VARCHAR(50) DEFAULT '',
+  `machine_id` VARCHAR(120) NOT NULL,
+  `plan_type` VARCHAR(30) NOT NULL DEFAULT 'term',
+  `duration_days` INT DEFAULT NULL,
+  `issued_at` DATETIME DEFAULT NULL,
+  `expires_at` DATETIME DEFAULT NULL,
+  `features_json` TEXT DEFAULT NULL,
+  `license_key` TEXT DEFAULT NULL,
+  `status` VARCHAR(30) NOT NULL DEFAULT 'pending',
+  `requested_by` VARCHAR(255) DEFAULT '',
+  `requested_by_id` INT DEFAULT NULL,
+  `approved_by` VARCHAR(255) DEFAULT '',
+  `approved_by_id` INT DEFAULT NULL,
+  `approved_at` DATETIME DEFAULT NULL,
+  `rejected_reason` VARCHAR(500) DEFAULT '',
+  `note` TEXT DEFAULT NULL,
+  `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX `idx_licenses_project` (`project_code`),
+  INDEX `idx_licenses_status` (`status`),
+  INDEX `idx_licenses_machine` (`machine_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

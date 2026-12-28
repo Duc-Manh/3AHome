@@ -15,6 +15,7 @@ import util from 'util';
 import { fileURLToPath } from 'url';
 import { pool } from '../config/db.js';
 import { sendConsultNotificationMail, sendCustomerAccountMail } from '../services/mailService.js';
+import { createLicenseRouter } from './licenseRoutes.js';
 
 const execAsync = util.promisify(exec);
 const __filename = fileURLToPath(import.meta.url);
@@ -4114,6 +4115,9 @@ function generateUniqueCustomerPassword() {
       });
     }
   });
+
+  // Quản lý cấp phát & phê duyệt Offline License (Ed25519)
+  router.use('/licenses', createLicenseRouter({ pool, requireStaff, requireAdmin }));
 
   return router;
 }
