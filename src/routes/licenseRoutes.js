@@ -4,6 +4,7 @@ import {
   buildLicFileObject,
   generateLicenseCode,
   getPublicKeyPem,
+  inferProjectCodeFromMachineId,
   normalizeMachineId,
   normalizeProjectCode,
   signOfflineLicense,
@@ -220,14 +221,15 @@ export function createLicenseRouter({ pool, requireStaff, requireAdmin }) {
       const actorName = getActorName(req.user);
       const actorId = Number(req.user?.id) || null;
 
-      const projectCode = normalizeProjectCode(req.body?.project_code || req.body?.projectCode || 'AAA_BIA5H');
+      const machineId = normalizeMachineId(req.body?.machine_id || req.body?.machineId);
+      const rawProjectCode = req.body?.project_code || req.body?.projectCode || '';
+      const projectCode = normalizeProjectCode(rawProjectCode) || inferProjectCodeFromMachineId(machineId);
       const matchedProject = SUPPORTED_PROJECTS.find((p) => p.code === projectCode);
       const projectName = String(
         req.body?.project_name || req.body?.projectName || matchedProject?.name || projectCode
       ).trim();
       const customerName = String(req.body?.customer_name || req.body?.customerName || '').trim();
       const customerPhone = String(req.body?.customer_phone || req.body?.customerPhone || '').trim();
-      const machineId = normalizeMachineId(req.body?.machine_id || req.body?.machineId);
       const rawPlan = String(req.body?.plan_type || req.body?.planType || 'term').trim().toLowerCase();
       const planType = ['trial', 'term', 'perpetual'].includes(rawPlan) ? rawPlan : 'term';
       const durationDays =
