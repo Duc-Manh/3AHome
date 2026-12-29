@@ -87,9 +87,10 @@ export function normalizeProjectCode(raw) {
 
 export function inferProjectCodeFromMachineId(rawMachineId) {
   const normalized = normalizeMachineId(rawMachineId);
-  const match = normalized.match(/^3A-([A-Z0-9_]+)-[A-F0-9]{4}-/);
-  if (match && match[1]) {
-    const slug = match[1];
+  // Hỗ trợ cả định dạng 5 cụm (3A-<SLUG>-XXXX-XXXX-XXXX) lẫn định dạng rút gọn 4 cụm (3A-XXXX-XXXX-XXXX)
+  const fivePartMatch = normalized.match(/^3A-([A-Z0-9_]+)-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}$/);
+  if (fivePartMatch && fivePartMatch[1]) {
+    const slug = fivePartMatch[1];
     return slug.startsWith('AAA_') ? slug : `AAA_${slug}`;
   }
   return 'AAA_BIA5H';
