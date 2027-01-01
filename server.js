@@ -158,23 +158,32 @@ const allowedOrigins = [
   'http://localhost:5000',
   'http://localhost:5173',
   'http://localhost:5174',
+  'http://localhost:5175',
+  'http://localhost:5176',
   'http://127.0.0.1:5000',
   'http://127.0.0.1:5173',
   'http://127.0.0.1:5174',
+  'http://127.0.0.1:5175',
+  'http://127.0.0.1:5176',
   'app://.',
   'file://'
 ];
+
+const LOCAL_DEV_ORIGIN_REGEX = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i;
 
 app.use(
   cors({
     origin: (origin, callback) => {
       // Cho phép request hợp lệ từ domain, app mobile và phần mềm Desktop AAA_Software (Electron/File protocol)
+      const isLocalDevOrigin =
+        process.env.NODE_ENV !== 'production' && LOCAL_DEV_ORIGIN_REGEX.test(origin || '');
       if (
         !origin ||
         origin === 'null' ||
         origin.startsWith('file://') ||
         origin.startsWith('app://') ||
         allowedOrigins.includes(origin) ||
+        isLocalDevOrigin ||
         origin.endsWith('3ahome.vn')
       ) {
         callback(null, true);

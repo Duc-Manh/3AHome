@@ -10,14 +10,19 @@ export const LICENSE_PREFIX = '3ALIC1';
 
 export const SUPPORTED_PROJECTS = [
   {
+    code: 'AAA_BMS',
+    name: 'Hệ thống Local BMS 3AHOME',
+    description: 'Phần mềm Local BMS/HMI chạy offline mạng LAN dùng chung cho các công trình & nhà máy'
+  },
+  {
+    code: 'AAA_FACTORY',
+    name: '3AHOME Factory BMS',
+    description: 'Phần mềm điều khiển & giám sát BMS/HMI nhà máy dùng chung cho mọi khách hàng'
+  },
+  {
     code: 'AAA_BIA5H',
     name: 'Nhà máy bia Ngũ Hành (BMS HMI Local)',
     description: 'Hệ thống điều khiển & giám sát BMS/HMI chạy offline mạng LAN (SQLite + MQTT)'
-  },
-  {
-    code: 'AAA_BMS_LOCAL',
-    name: 'Hệ thống BMS Local 3AHOME',
-    description: 'Phần mềm BMS điều khiển tập trung tại công trình không cần Internet'
   },
   {
     code: 'AAA_IOT_LOCAL',
@@ -87,13 +92,13 @@ export function normalizeProjectCode(raw) {
 
 export function inferProjectCodeFromMachineId(rawMachineId) {
   const normalized = normalizeMachineId(rawMachineId);
-  // Hỗ trợ cả định dạng 5 cụm (3A-<SLUG>-XXXX-XXXX-XXXX) lẫn định dạng rút gọn 4 cụm (3A-XXXX-XXXX-XXXX)
+  // Hỗ trợ cả định dạng 5 cụm (3A-<SLUG>-XXXX-XXXX-XXXX) lẫn định dạng rút gọn 4 cụm dùng chung (3A-XXXX-XXXX-XXXX)
   const fivePartMatch = normalized.match(/^3A-([A-Z0-9_]+)-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}$/);
   if (fivePartMatch && fivePartMatch[1]) {
     const slug = fivePartMatch[1];
     return slug.startsWith('AAA_') ? slug : `AAA_${slug}`;
   }
-  return 'AAA_BIA5H';
+  return 'AAA_BMS';
 }
 
 export function generateLicenseCode(projectCode) {
